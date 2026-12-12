@@ -1,7 +1,11 @@
 import numpy as np
 import torch
 
-from trex import AntitonicScoreMatchingRegression, estimate_antitonic_score
+from trex import (
+    AntitonicScore,
+    AntitonicScoreMatchingRegression,
+    estimate_antitonic_score,
+)
 
 
 def test_estimate_antitonic_score_is_decreasing():
@@ -46,3 +50,24 @@ def test_antitonic_score_matching_regression_smoke_fit_predict_and_infer():
     assert np.all(np.isfinite(model.beta_))
     assert np.all(np.isfinite(model.std_errors_))
     assert np.linalg.norm(model.coef_ - beta) < 0.35
+    assert model.converged_
+    design = np.column_stack([np.ones(n), X.astype(np.float32)])
+    np.testing.assert_allclose(
+        design.T @ model.score_(model.residuals_) / n, 0, atol=2e-8
+    )
+
+
+def test_gaussian_score_solves_least_squares_from_nonoptimal_start():
+    x = np.column_stack([np.ones(6), np.arange(6)])
+    y = np.array([1.0, 2.0, 6.0, 7.0, 9.0, 10.0])
+    # psi(r) = -r over the entire range visited by Newton's method.
+    score = AntitonicScore(
+        np.array([-20.0, 20.0]), np.array([20.0, -20.0]), np.array([-1.0])
+    )
+    np.testing.assert_array_equal(
+        score.derivative([-21.0, 2.0, 21.0]), [0.0, -1.0, 0.0]
+    )
+    model = AntitonicScoreMatchingRegression(device="cpu", max_iter=1, ridge=0)
+    beta, converged = model._solve_for_beta(x, y, np.zeros(2), score)
+    assert converged
+    np.testing.assert_allclose(beta, np.linalg.lstsq(x, y, rcond=None)[0], atol=1e-12)
