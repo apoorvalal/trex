@@ -1,9 +1,28 @@
 import torch
 
 from .base import ChoiceModel
+from .._utils import _is_lbfgs_optimizer
 
 
-class BinaryLogit(ChoiceModel):
+class _BinaryChoice(ChoiceModel):
+    def fit(self, X, y, init_params=None, verbose=False, *, stderr=True):
+        """Fit binary choices with one response per row of the design."""
+        X = torch.as_tensor(X, device=self.device)
+        y = torch.as_tensor(y, device=self.device)
+        if X.ndim != 2:
+            raise ValueError("Expected X with shape (n, p)")
+        if y.ndim == 2 and y.shape[1] == 1:
+            y = y[:, 0]
+        if y.ndim != 1 or torch.any((y < 0) | (y > 1)):
+            raise ValueError("Binary responses must be a vector with values in [0, 1]")
+        if init_params is not None:
+            init_params = torch.as_tensor(init_params, device=self.device)
+            if init_params.shape != (X.shape[1],):
+                raise ValueError("Expected one initial coefficient per feature")
+        return super().fit(X, y, init_params, verbose, stderr=stderr)
+
+
+class BinaryLogit(_BinaryChoice):
     """
     Binary Logit model for discrete choice analysis.
 
@@ -75,10 +94,7 @@ class BinaryLogit(ChoiceModel):
         Raises:
             ValueError: If model has not been fitted yet.
         """
-        if not self.params or "coef" not in self.params:
-            raise ValueError("Model has not been fitted yet.")
-        logits = X @ self.params["coef"]
-        return torch.sigmoid(logits)
+        return torch.sigmoid(self._predict_linear_predictor(X))
 
     def simulate(self, X: torch.Tensor) -> torch.Tensor:
         """
@@ -131,7 +147,7 @@ class BinaryLogit(ChoiceModel):
         }
 
 
-class BinaryProbit(ChoiceModel):
+class BinaryProbit(_BinaryChoice):
     """
     Binary Probit model for discrete choice analysis.
 
@@ -213,11 +229,8 @@ class BinaryProbit(ChoiceModel):
         Raises:
             ValueError: If model has not been fitted yet.
         """
-        if not self.params or "coef" not in self.params:
-            raise ValueError("Model has not been fitted yet.")
-        logits = X @ self.params["coef"]
-        norm_dist = torch.distributions.Normal(0, 1)
-        return norm_dist.cdf(logits)
+        logits = self._predict_linear_predictor(X)
+        return 0.5 * torch.special.erfc(-logits / 2**0.5)
 
     def simulate(self, X: torch.Tensor) -> torch.Tensor:
         """
@@ -299,24 +312,28 @@ class MultinomialLogit(ChoiceModel):
         Returns:
             Fitted model.
         """
-        n_features = X.shape[1]
-        n_choices = y.shape[1]
-
-        # Reshape init_params for multinomial case
-        if init_params is not None:
-            if init_params.ndim == 1:
-                init_params = init_params.reshape(n_features, n_choices - 1)
-        else:
-            # Initialize as matrix, then flatten for optimizer
-            init_params = (
-                torch.randn(
-                    n_features, n_choices - 1, device=self.device, dtype=X.dtype
-                )
-                * 0.01
+        X = torch.as_tensor(X, device=self.device)
+        y = torch.as_tensor(y, device=self.device)
+        if (
+            X.ndim != 2
+            or y.ndim != 2
+            or y.shape[1] < 2
+            or (not torch.all((y == 0) | (y == 1)) or not torch.all(y.sum(1) == 1))
+        ):
+            raise ValueError(
+                "Expected a design matrix and one-hot choices with at least two alternatives"
             )
-
-        # Flatten for optimizer
-        init_params_flat = init_params.flatten()
+        n_features, n_choices = X.shape[1], y.shape[1]
+        n_params = n_features * (n_choices - 1)
+        if init_params is None:
+            init_params_flat = X.new_zeros(n_params)
+        else:
+            init_params = torch.as_tensor(init_params, device=self.device)
+            if init_params.shape not in {(n_params,), (n_features, n_choices - 1)}:
+                raise ValueError(
+                    "Initial coefficients must match the features and non-base choices"
+                )
+            init_params_flat = init_params.flatten()
 
         # Call parent fit with flattened params
         super().fit(X, y, init_params=init_params_flat, verbose=verbose)
@@ -388,17 +405,7 @@ class MultinomialLogit(ChoiceModel):
         Raises:
             ValueError: If model has not been fitted yet.
         """
-        if not self.params or "coef" not in self.params:
-            raise ValueError("Model has not been fitted yet.")
-        X = X.to(self.device)
-        params_full = torch.cat(
-            [
-                self.params["coef"],
-                torch.zeros(X.shape[1], 1, device=self.device, dtype=X.dtype),
-            ],
-            dim=1,
-        )
-        logits = X @ params_full
+        logits = torch.nn.functional.pad(self._predict_linear_predictor(X), (0, 1))
         return torch.nn.functional.softmax(logits, dim=1)
 
     def simulate(self, X: torch.Tensor) -> torch.Tensor:
@@ -477,6 +484,44 @@ class LowRankLogit(ChoiceModel):
         self.n_items = n_items
         self.lam = lam  # Regularization parameter
 
+    def _choice_inputs(self, users, assortments, choices=None):
+        users = torch.as_tensor(users, device=self.device)
+        if users.ndim != 1 or not len(users):
+            raise ValueError("Expected a nonempty vector of user indices")
+        if choices is not None:
+            choices = torch.as_tensor(choices, device=self.device)
+            if choices.shape != users.shape:
+                raise ValueError("Expected one chosen item per user observation")
+        for indices, size in ((users, self.n_users), (choices, self.n_items)):
+            if indices is not None and (
+                not torch.all((indices >= 0) & (indices < size))
+                or (
+                    indices.is_floating_point()
+                    and not torch.equal(indices, indices.round())
+                )
+            ):
+                raise ValueError("User and item indices must be integers in range")
+        users = users.long()
+        if choices is not None:
+            choices = choices.long()
+        if assortments is not None:
+            mask = torch.as_tensor(assortments, device=self.device)
+            if mask.shape != (len(users), self.n_items) or not torch.all(
+                (mask == 0) | (mask == 1)
+            ):
+                raise ValueError(
+                    "Expected binary assortments of shape (n_obs, n_items)"
+                )
+            assortments = mask.bool()
+            if not assortments.any(dim=1).all():
+                raise ValueError("Each assortment must contain at least one item")
+            if (
+                choices is not None
+                and not assortments.gather(1, choices[:, None]).all()
+            ):
+                raise ValueError("Each chosen item must be available in its assortment")
+        return users, choices, assortments
+
     def _negative_log_likelihood(
         self,
         params: torch.Tensor,
@@ -521,7 +566,7 @@ class LowRankLogit(ChoiceModel):
 
         # Compute log-softmax over available items
         log_probs = torch.nn.functional.log_softmax(utilities, dim=1)
-        nll = -torch.sum(log_probs[torch.arange(len(item_indices)), item_indices])
+        nll = -log_probs.gather(1, item_indices[:, None]).sum()
 
         # Add regularization: λ/2(||A||_F^2 + ||B||_F^2) approximates λ||Θ||_*
         if self.lam > 0:
@@ -552,11 +597,7 @@ class LowRankLogit(ChoiceModel):
         Returns:
             self
         """
-        # Move data to device
-        X = X.to(self.device)
-        y = y.to(self.device)
-        if assortments is not None:
-            assortments = assortments.to(self.device)
+        X, y, assortments = self._choice_inputs(X, assortments, y)
 
         if init_params is None:
             A_init = torch.randn(self.n_users, self.rank, device=self.device) * 0.1
@@ -565,10 +606,12 @@ class LowRankLogit(ChoiceModel):
         else:
             init_params = init_params.to(self.device)
 
-        current_params = init_params.clone().requires_grad_(True)
+        current_params = init_params.detach().clone().requires_grad_(True)
 
-        if self.optimizer_class == torch.optim.LBFGS:
-            optimizer = self.optimizer_class([current_params], max_iter=20)
+        if _is_lbfgs_optimizer(self.optimizer_class):
+            optimizer = self.optimizer_class(
+                [current_params], max_iter=20, line_search_fn="strong_wolfe"
+            )
         else:
             optimizer = self.optimizer_class([current_params])
 
@@ -582,7 +625,7 @@ class LowRankLogit(ChoiceModel):
                 loss.backward()
                 return loss
 
-            if self.optimizer_class == torch.optim.LBFGS:
+            if _is_lbfgs_optimizer(self.optimizer_class):
                 loss_val = optimizer.step(closure)
             else:
                 loss_val = closure()
@@ -603,7 +646,8 @@ class LowRankLogit(ChoiceModel):
         self.iterations_run = i + 1
         self._fitted_X = X.detach()
         self._fitted_y = y.detach()
-        self._compute_standard_errors()
+        # Factor rotations leave utilities unchanged, so no naive Fisher SEs.
+        self.params.update(se=None, vcov=None)
 
         # Unpack and store final parameters with zero-sum constraint
         A = self.params["coef"][: self.n_users * self.rank].reshape(
@@ -637,11 +681,7 @@ class LowRankLogit(ChoiceModel):
         if not self.params or "theta" not in self.params:
             raise ValueError("Model has not been fitted yet.")
 
-        X = X.to(self.device)
-        if assortments is not None:
-            assortments = assortments.to(self.device)
-
-        user_indices = X.long()
+        user_indices, _, assortments = self._choice_inputs(X, assortments)
         utilities = self.params["theta"][user_indices]
 
         # Mask unavailable items
@@ -691,8 +731,7 @@ class LowRankLogit(ChoiceModel):
 
         This method evaluates the impact of changing the choice set (assortment)
         on market shares, choice probabilities, and optionally expected revenues.
-        The low-rank structure allows heterogeneous user preferences, avoiding
-        the IIA problem of standard multinomial logit.
+        Preferences vary by user. Conditional on a user, logit still imposes IIA.
 
         Args:
             user_indices: User indices to evaluate (n_obs,)
@@ -727,7 +766,12 @@ class LowRankLogit(ChoiceModel):
 
         # Move inputs to device
         if item_revenues is not None:
-            item_revenues = item_revenues.to(self.device)
+            item_revenues = torch.as_tensor(item_revenues, device=self.device)
+            if (
+                item_revenues.shape != (self.n_items,)
+                or not torch.isfinite(item_revenues).all()
+            ):
+                raise ValueError("Expected one finite revenue per item")
 
         # Compute choice probabilities under both scenarios
         baseline_probs = self.predict_proba(user_indices, baseline_assortments)
