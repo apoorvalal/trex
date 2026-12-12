@@ -4,21 +4,8 @@ from typing import Optional, Literal
 import torch
 
 
-def estimate_ccps(
-    states: torch.Tensor,
-    actions: torch.Tensor,
-    n_states: int,
-    n_choices: int,
-    method: Literal["frequency"] = "frequency",
-    bandwidth: Optional[float] = None,
-) -> torch.Tensor:
-    """Frequency CCPs on the input device; unobserved states use uniform rows.
-
-    ``bandwidth`` is retained for compatibility and unused by this estimator.
-    Zero empirical probabilities are permitted; inversion uses 0 log 0 = 0.
-    """
-    if method != "frequency":
-        raise NotImplementedError(f"Method {method} not implemented")
+def _joint_indices(states, actions, n_states, n_choices):
+    """Validate both coordinates before flattening the state-action pairs."""
     if (
         n_states < 1
         or n_choices < 1
@@ -36,8 +23,27 @@ def estimate_ccps(
             or (values.is_floating_point() and not torch.equal(values, values.round()))
         ):
             raise ValueError("State/action indices must be integers in range")
-    actions = actions.to(device=states.device, dtype=torch.long)
-    joint = states.long() * n_choices + actions
+    return states.long() * n_choices + actions.to(
+        device=states.device, dtype=torch.long
+    )
+
+
+def estimate_ccps(
+    states: torch.Tensor,
+    actions: torch.Tensor,
+    n_states: int,
+    n_choices: int,
+    method: Literal["frequency"] = "frequency",
+    bandwidth: Optional[float] = None,
+) -> torch.Tensor:
+    """Frequency CCPs on the input device; unobserved states use uniform rows.
+
+    ``bandwidth`` is retained for compatibility and unused by this estimator.
+    Zero empirical probabilities are permitted; inversion uses 0 log 0 = 0.
+    """
+    if method != "frequency":
+        raise NotImplementedError(f"Method {method} not implemented")
+    joint = _joint_indices(states, actions, n_states, n_choices)
     counts = (
         torch.bincount(joint, minlength=n_states * n_choices)
         .reshape(n_states, n_choices)

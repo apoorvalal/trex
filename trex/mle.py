@@ -1,5 +1,5 @@
 from abc import abstractmethod
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 import numpy as np
 import torch
@@ -69,6 +69,8 @@ class MaximumLikelihoodEstimator(BaseEstimator):
     ):
         super().__init__(device=device)
         self.optimizer_class = optimizer if optimizer is not None else torch.optim.LBFGS
+        if maxiter < 1:
+            raise ValueError("maxiter must be positive")
         self.maxiter = maxiter
         self.tol = tol
         self.params: Dict[str, torch.Tensor] = {}
@@ -190,7 +192,7 @@ class MaximumLikelihoodEstimator(BaseEstimator):
         if not X.is_floating_point():
             X = X.to(torch.float64)
         y = _to_tensor(y, self.device, dtype=X.dtype)
-        if X.ndim != 2 or y.shape[0] != X.shape[0] or len(X) == 0:
+        if X.ndim != 2 or y.ndim == 0 or y.shape[0] != X.shape[0] or len(X) == 0:
             raise ValueError("X and y must have matching, nonempty rows")
         if not torch.isfinite(X).all() or not torch.isfinite(y).all():
             raise ValueError("X and y must be finite")
@@ -198,7 +200,7 @@ class MaximumLikelihoodEstimator(BaseEstimator):
         if init_params is None:
             init_params_val = torch.zeros(n_features, device=self.device, dtype=X.dtype)
         else:
-            init_params_val = init_params.to(device=self.device, dtype=X.dtype)
+            init_params_val = _to_tensor(init_params, self.device, dtype=X.dtype)
 
         current_params = init_params_val.detach().clone().requires_grad_(True)
 
@@ -285,6 +287,8 @@ class MaximumLikelihoodEstimator(BaseEstimator):
                     raise ValueError("Each fixed-effect ID vector must be 1D.")
                 if block_tensor.shape[0] != n_obs:
                     raise ValueError("Fixed-effect ID vectors must match `X` rows.")
+                if not torch.isfinite(block_tensor).all():
+                    raise ValueError("Fixed-effect IDs must be finite.")
 
                 unique_ids, codes = torch.unique(
                     block_tensor, sorted=True, return_inverse=True
@@ -403,8 +407,8 @@ class MaximumLikelihoodEstimator(BaseEstimator):
         dense = _to_tensor(design, device=self.device, dtype=dtype)
         if dense.ndim != 2 or dense.shape[0] != n_obs:
             raise ValueError("Dense FE design matrices must be 2D with `n_obs` rows.")
-        if not torch.allclose(
-            dense.sum(dim=1), torch.ones(n_obs, device=self.device, dtype=dtype)
+        if not torch.all((dense == 0) | (dense == 1)) or not torch.all(
+            dense.sum(dim=1) == 1
         ):
             raise ValueError(
                 "Dense FE design matrices must be one-hot incidence matrices."
@@ -584,11 +588,7 @@ class MaximumLikelihoodEstimator(BaseEstimator):
             return []
 
         if fe is None and fe_design is None:
-            if self._fitted_X is not None and n_obs == self._fitted_X.shape[0]:
-                return fitted_blocks
-            raise ValueError(
-                "Prediction for FE models requires `fe` or `fe_design` for new data."
-            )
+            return fitted_blocks
 
         if fe is not None and fe_design is not None:
             raise ValueError("Provide exactly one of `fe` or `fe_design`, not both.")
@@ -659,6 +659,14 @@ class MaximumLikelihoodEstimator(BaseEstimator):
 
         return pred_blocks
 
+    def _offset_vector(self, offset, n_obs, dtype):
+        values = _to_tensor(offset, self.device, dtype=dtype)
+        if values.shape == (n_obs, 1):
+            values = values[:, 0]
+        if values.shape != (n_obs,) or not torch.isfinite(values).all():
+            raise ValueError("`offset` must have one finite entry per observation.")
+        return values
+
     def _predict_linear_predictor(
         self,
         X: torch.Tensor,
@@ -671,27 +679,26 @@ class MaximumLikelihoodEstimator(BaseEstimator):
             raise ValueError("Model has not been fitted yet.")
 
         X = _to_tensor(X, self.device, dtype=self.params["coef"].dtype)
+        if X.ndim != 2 or X.shape[1] != self.params["coef"].shape[0]:
+            raise ValueError("Prediction features must match the fitted model.")
         linear_predictor = X @ self.params["coef"]
 
+        if offset is not None:
+            linear_predictor = linear_predictor + self._offset_vector(
+                offset, len(X), X.dtype
+            )
         if self._fit_context is None:
-            if offset is not None:
-                linear_predictor = linear_predictor + _to_tensor(
-                    offset, self.device, dtype=X.dtype
-                )
             return linear_predictor
 
         fitted_offset = self._fit_context["offset"]
-        if offset is not None:
-            linear_predictor = linear_predictor + _to_tensor(
-                offset, self.device, dtype=X.dtype
+        reuse_offset = fitted_offset is not None and offset is None
+        reuse_fe = self._fit_context["fe_blocks"] and fe is None and fe_design is None
+        if (reuse_offset or reuse_fe) and not torch.equal(X, self._fitted_X):
+            raise ValueError(
+                "Supply the fitted model's offset and/or fixed effects (fe or fe_design) for new data."
             )
-        elif fitted_offset is not None:
-            if self._fitted_X is not None and X.shape[0] == self._fitted_X.shape[0]:
-                linear_predictor = linear_predictor + fitted_offset
-            else:
-                raise ValueError(
-                    "Prediction for offset models requires an explicit `offset` for new data."
-                )
+        if reuse_offset:
+            linear_predictor = linear_predictor + fitted_offset
 
         fe_blocks = self._prepare_prediction_fe_blocks(
             fe=fe,
@@ -710,7 +717,6 @@ class MaximumLikelihoodEstimator(BaseEstimator):
             return
 
         X = self._fit_context["X"]
-        y = self._fit_context["y"]
         fe_blocks = self._fit_context["fe_blocks"]
         offset = self._fit_context["offset"]
         hdfe_index = self._fit_context["hdfe_index"]
@@ -887,8 +893,6 @@ class MaximumLikelihoodEstimator(BaseEstimator):
 
         if X.ndim != 2 or len(X) == 0 or y.shape != (len(X),):
             raise ValueError("Expected nonempty X (n,p) and y (n,)")
-        if not X.is_floating_point():
-            X, y = X.to(torch.float64), y.to(torch.float64)
         if not torch.isfinite(X).all() or not torch.isfinite(y).all():
             raise ValueError("X and y must be finite")
         if isinstance(self, LogisticRegression) and torch.any((y < 0) | (y > 1)):
@@ -903,12 +907,7 @@ class MaximumLikelihoodEstimator(BaseEstimator):
 
         offset_tensor = None
         if offset is not None:
-            offset_tensor = _to_tensor(offset, self.device, dtype=X.dtype).flatten()
-            if (
-                offset_tensor.shape[0] != n_obs
-                or not torch.isfinite(offset_tensor).all()
-            ):
-                raise ValueError("`offset` must have one entry per observation.")
+            offset_tensor = self._offset_vector(offset, n_obs, X.dtype)
 
         fe_blocks = self._canonicalize_fe_inputs(
             fe=fe,
@@ -1014,13 +1013,17 @@ class MaximumLikelihoodEstimator(BaseEstimator):
             self.params["fe_coef"] = [values.detach() for values in fe_coef]
 
         self.iterations_run = i + 1
-        self._fitted_X = X.detach()
+        # Keep a snapshot for matching row-specific effects even when the caller
+        # later reorders the original input tensor in place.
+        self._fitted_X = (
+            X.detach().clone() if fe_blocks or offset is not None else X.detach()
+        )
         self._fitted_y = y.detach()
         self._fit_context = {
-            "X": X.detach(),
+            "X": self._fitted_X,
             "y": y.detach(),
             "fe_blocks": fe_blocks,
-            "offset": None if offset_tensor is None else offset_tensor.detach(),
+            "offset": None if offset_tensor is None else offset_tensor.detach().clone(),
             "hdfe_index": hdfe_index,
         }
 
@@ -1032,7 +1035,7 @@ class MaximumLikelihoodEstimator(BaseEstimator):
     def to(self, device):
         """Move model parameters and fitted data to device."""
         super().to(device)
-        if self.params:
+        if isinstance(self.params, dict) and self.params:
             moved_params = {}
             for key, value in self.params.items():
                 if isinstance(value, torch.Tensor):
@@ -1052,8 +1055,8 @@ class MaximumLikelihoodEstimator(BaseEstimator):
 
         if self._fit_context is not None:
             moved_context = dict(self._fit_context)
-            moved_context["X"] = moved_context["X"].to(device)
-            moved_context["y"] = moved_context["y"].to(device)
+            moved_context["X"] = self._fitted_X
+            moved_context["y"] = self._fitted_y
             moved_context["fe_blocks"] = [
                 {
                     **block,
@@ -1125,7 +1128,7 @@ class MaximumLikelihoodEstimator(BaseEstimator):
         Print a formatted summary of model estimation results.
 
         Displays a comprehensive table including parameter estimates, standard
-        errors, t-statistics, p-values, and confidence intervals (if standard
+        errors, z-statistics, p-values, and confidence intervals (if standard
         errors are available).
 
         Args:
@@ -1140,13 +1143,15 @@ class MaximumLikelihoodEstimator(BaseEstimator):
             print("Model has not been fitted yet.")
             return
 
+        if not 0 < alpha < 1:
+            raise ValueError("alpha must be between 0 and 1")
         print(f"{self.__class__.__name__} Results")
         print("=" * 50)
         print(f"Optimizer: {_optimizer_display_name(self.optimizer_class)}")
         if hasattr(self, "iterations_run"):
             print(f"Optimization: {self.iterations_run}/{self.maxiter} iterations")
         if self.history["loss"]:
-            print(f"Final Mean Log-Likelihood: {-self.history['loss'][-1]:.4f}")
+            print(f"Last recorded loss: {self.history['loss'][-1]:.6g}")
         print(f"Device: {self.device}")
 
         n_obs = self._fitted_X.shape[0] if self._fitted_X is not None else "Unknown"
@@ -1167,34 +1172,46 @@ class MaximumLikelihoodEstimator(BaseEstimator):
 
         print("\n" + "=" * 50)
 
-        coef = self.params["coef"].detach().cpu().numpy().ravel()
+        coefficients = self.params["coef"]
+        coef = coefficients.detach().cpu().numpy().ravel()
+        labels = [f"x{i}" for i in range(len(coef))]
+        if self._fitted_X is not None and self._fitted_X.ndim == 2:
+            constants = (self._fitted_X == 1).all(0).tolist()
+            if len(constants) == coefficients.shape[0]:
+                labels = [
+                    "const" if is_one else f"x{i}" for i, is_one in enumerate(constants)
+                ]
+                if coefficients.ndim == 2:
+                    labels = [
+                        f"{name}[{j}]"
+                        for name in labels
+                        for j in range(coefficients.shape[1])
+                    ]
 
         if self.params.get("se") is not None:
             se = self.params["se"].detach().cpu().numpy()
-            t_stats = coef / se
-            p_values = 2 * (1 - stats.norm.cdf(np.abs(t_stats)))
+            z_stats = coef / se
+            p_values = 2 * stats.norm.sf(np.abs(z_stats))
 
             critical_val = stats.norm.ppf(1 - alpha / 2)
             ci_lower = coef - critical_val * se
             ci_upper = coef + critical_val * se
 
             print(
-                f"{'Variable':<12} {'Coef.':<10} {'Std.Err.':<10} {'t':<8} {'P>|t|':<8} {'[{:.1f}%'.format((1 - alpha) * 100):<8} {'Conf. Interval]':<8}"
+                f"{'Variable':<12} {'Coef.':<10} {'Std.Err.':<10} {'z':<8} {'P>|z|':<10} {'[{:.1f}%'.format((1 - alpha) * 100):<8} {'Conf. Interval]':<8}"
             )
             print("-" * 70)
 
-            for i in range(len(coef)):
-                var_name = f"x{i}" if i > 0 else "const" if i == 0 else f"x{i}"
+            for i, var_name in enumerate(labels):
                 print(
-                    f"{var_name:<12} {coef[i]:<10.4f} {se[i]:<10.4f} {t_stats[i]:<8.3f} {p_values[i]:<8.3f} {ci_lower[i]:<8.3f} {ci_upper[i]:<8.3f}"
+                    f"{var_name:<12} {coef[i]:<10.4f} {se[i]:<10.4f} {z_stats[i]:<8.3f} {p_values[i]:<10.3g} {ci_lower[i]:<8.3f} {ci_upper[i]:<8.3f}"
                 )
         else:
             print(f"{'Variable':<12} {'Coef.':<10}")
             print("-" * 22)
-            for i in range(len(coef)):
-                var_name = f"x{i}" if i > 0 else "const" if i == 0 else f"x{i}"
+            for i, var_name in enumerate(labels):
                 print(f"{var_name:<12} {coef[i]:<10.4f}")
-            print("\nNote: Standard errors could not be computed.")
+            print("\nStandard errors unavailable.")
 
         print("=" * 50)
 

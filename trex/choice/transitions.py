@@ -10,9 +10,12 @@ References:
     Rust (1987): "Optimal replacement of GMC bus engines"
 """
 
+from math import isfinite
 import torch
 import torch.nn as nn
 from typing import Optional, Literal
+
+from .ccp_estimators import _joint_indices, estimate_ccps
 
 
 def estimate_transition_matrix(
@@ -62,20 +65,12 @@ def estimate_transition_matrix(
         Rawat & Rust (2025), Section 3: RL methods work with estimated transitions
     """
     if method == "frequency":
-        # Nonparametric frequency estimator
-        P = torch.zeros(n_states, n_choices, n_states)
-        for x in range(n_states):
-            for a in range(n_choices):
-                mask = (states == x) & (actions == a)
-                if mask.sum() > 0:
-                    next_state_counts = torch.bincount(
-                        next_states[mask], minlength=n_states
-                    )
-                    P[x, a, :] = next_state_counts / next_state_counts.sum()
-                else:
-                    # If (x, a) never observed, use uniform distribution
-                    P[x, a, :] = 1.0 / n_states
-        return P
+        # A transition row is a categorical distribution conditional on (x, a).
+        # The frequency estimator also supplies uniform rows for unseen pairs.
+        pairs = _joint_indices(states, actions, n_states, n_choices)
+        return estimate_ccps(
+            pairs, next_states, n_states * n_choices, n_states
+        ).reshape(n_states, n_choices, n_states)
     elif method == "kernel":
         # Kernel smoothing for continuous/high-dimensional states
         raise NotImplementedError("Kernel estimation coming in Phase 3")
@@ -121,13 +116,27 @@ def discretize_state(
     References:
         Rust (1987): Uses uniform discretization for mileage state space
     """
+    if (
+        continuous_state.ndim != 1
+        or not continuous_state.numel()
+        or not torch.isfinite(continuous_state).all()
+    ):
+        raise ValueError("Expected a nonempty finite vector of states.")
+    if n_bins < 1:
+        raise ValueError("n_bins must be positive.")
+    if continuous_state.dtype not in (torch.float32, torch.float64):
+        continuous_state = continuous_state.double()
     if method == "quantile":
         # Equal counts per bin using quantiles
-        quantiles = torch.linspace(0, 1, n_bins + 1)
+        quantiles = torch.linspace(
+            0,
+            1,
+            n_bins + 1,
+            device=continuous_state.device,
+            dtype=continuous_state.dtype,
+        )
         bin_edges = torch.quantile(continuous_state, quantiles)
-        bin_edges[-1] = continuous_state.max() + 1  # Ensure last value included
-        discrete_state = torch.bucketize(continuous_state, bin_edges[1:-1])
-        return discrete_state
+        return torch.searchsorted(bin_edges[1:-1], continuous_state)
     elif method == "uniform":
         # Equal width bins
         if state_min is None:
@@ -135,6 +144,10 @@ def discretize_state(
         if state_max is None:
             state_max = continuous_state.max().item()
 
+        if not isfinite(state_min) or not isfinite(state_max) or state_max < state_min:
+            raise ValueError("Expected finite ordered state bounds.")
+        if state_max == state_min:
+            return torch.zeros_like(continuous_state, dtype=torch.long)
         bin_width = (state_max - state_min) / n_bins
         discrete_state = torch.floor((continuous_state - state_min) / bin_width).long()
         # Clamp to valid range
@@ -160,7 +173,7 @@ class DeepValueFunction(nn.Module):
         self,
         state_dim: int,
         n_choices: int,
-        hidden_dims: list[int] = [128, 64],
+        hidden_dims: tuple[int, ...] = (128, 64),
     ):
         """
         Initialize deep value function network.

@@ -2,7 +2,7 @@
 
 Run from the repository root:
 
-    uv run python examples/reproduce_synthdid_readme.py
+    python examples/reproduce_synthdid_readme.py
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from trex.panel import panel_estimates
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SYNTHDID_DATA = REPO_ROOT.parent / "_refs" / "synthdid" / "data" / "california_prop99.csv"
+SYNTHDID_DATA = REPO_ROOT / "tests" / "data" / "california_prop99.csv"
 
 
 def load_california_prop99(path: Path = SYNTHDID_DATA):

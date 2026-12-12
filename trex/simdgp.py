@@ -18,8 +18,11 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 from .base import BaseEstimator
-from .preprocessing import TabularTransformer
-from .metrics import distribution_metrics, sliced_wasserstein_distance
+from .preprocessing import TabularTransformer as TabularTransformer
+from .metrics import (
+    distribution_metrics as distribution_metrics,
+    sliced_wasserstein_distance as sliced_wasserstein_distance,
+)
 
 
 def _as_tensor(
@@ -40,9 +43,33 @@ def _as_2d_tensor(
     tensor = _as_tensor(value, device=device, dtype=dtype)
     if tensor.ndim == 1:
         tensor = tensor.unsqueeze(1)
-    if tensor.ndim != 2:
-        raise ValueError("Expected a two-dimensional tabular array.")
+    if tensor.ndim != 2 or not tensor.numel() or not torch.isfinite(tensor).all():
+        raise ValueError("Expected a finite, nonempty two-dimensional tabular array.")
     return tensor
+
+
+class _TabularGenerator(BaseEstimator):
+    def _training_inputs(self, X, context):
+        x = _as_2d_tensor(X, self.device)
+        c = self._context_tensor(context, len(x), fitting=True)
+        self.context_dim_ = c.shape[1]
+        return x, c
+
+    def _context_tensor(self, context, n, *, fitting=False):
+        if n < 1:
+            raise ValueError("Sample size must be positive.")
+        c = (
+            torch.empty(n, 0, device=self.device, dtype=torch.float32)
+            if context is None
+            else _as_2d_tensor(context, self.device)
+        )
+        if c.shape[0] != n:
+            raise ValueError("Context rows must match X rows or requested sample size.")
+        if not fitting and c.shape[1] != self.context_dim_:
+            raise ValueError(
+                f"Expected {self.context_dim_} context columns, got {c.shape[1]}."
+            )
+        return c
 
 
 class _MLP(nn.Module):
@@ -113,9 +140,14 @@ class _WGANGenerator(nn.Module):
         if context is None:
             if n is None:
                 raise ValueError("Pass either context or n.")
-            context = torch.zeros(n, 0, device=next(self.parameters()).device)
+            context = next(self.parameters()).new_zeros(n, 0)
         if noise is None:
-            noise = torch.randn(context.shape[0], self.noise_dim, device=context.device)
+            noise = torch.randn(
+                context.shape[0],
+                self.noise_dim,
+                device=context.device,
+                dtype=context.dtype,
+            )
         elif noise.shape[0] != context.shape[0]:
             raise ValueError("Noise and context must have the same number of rows.")
         output = self.mlp(torch.cat([noise, context], dim=1))
@@ -232,8 +264,10 @@ class _OptimisticAdam(torch.optim.Optimizer):
         return loss
 
 
-class TabularWGAN(BaseEstimator):
+class TabularWGAN(_TabularGenerator):
     """Wasserstein GAN with gradient penalty for tabular simulation."""
+
+    _device_attributes = ("generator", "critic")
 
     def __init__(
         self,
@@ -313,8 +347,7 @@ class TabularWGAN(BaseEstimator):
         """
         if self.seed is not None:
             torch.manual_seed(self.seed)
-        x = _as_2d_tensor(X, self.device)
-        c = self._context_tensor(context, x.shape[0])
+        x, c = self._training_inputs(X, context)
         input_dim = x.shape[1]
         context_dim = c.shape[1]
         noise_dim = int(self.noise_dim or input_dim)
@@ -330,13 +363,13 @@ class TabularWGAN(BaseEstimator):
             lower,
             upper,
             self.binary_dims,
-        ).to(self.device)
+        ).to(x)
         self.critic = _WGANCritic(
             input_dim,
             context_dim,
             self.critic_hidden_dims,
             self.critic_dropout,
-        ).to(self.device)
+        ).to(x)
 
         loader = DataLoader(
             TensorDataset(x, c),
@@ -414,21 +447,13 @@ class TabularWGAN(BaseEstimator):
         """
         if not hasattr(self, "generator"):
             raise RuntimeError("TabularWGAN must be fitted before sampling.")
+        c = self._context_tensor(context, n)
         was_training = self.generator.training
         self.generator.eval()
         with torch.no_grad():
-            c = self._context_tensor(context, n)
             sample = self.generator(c, n=n).detach().cpu()
         self.generator.train(was_training)
         return sample
-
-    def _context_tensor(self, context: Optional[Any], n: int) -> torch.Tensor:
-        if context is None:
-            return torch.zeros(n, 0, device=self.device)
-        c = _as_2d_tensor(context, self.device)
-        if c.shape[0] != n:
-            raise ValueError("Context rows must match X rows or requested sample size.")
-        return c
 
     def _bound_tensor(self, bound: Optional[Any], dim: int) -> Optional[torch.Tensor]:
         if bound is None:
@@ -444,7 +469,7 @@ class TabularWGAN(BaseEstimator):
         fake_x: torch.Tensor,
         context: torch.Tensor,
     ) -> torch.Tensor:
-        alpha = torch.rand(real_x.shape[0], 1, device=real_x.device)
+        alpha = torch.rand(real_x.shape[0], 1, device=real_x.device, dtype=real_x.dtype)
         mixed = (alpha * real_x + (1.0 - alpha) * fake_x).requires_grad_(True)
         critic_mixed = self.critic(mixed, context)
         gradients = torch.autograd.grad(
@@ -464,7 +489,7 @@ class TabularWGAN(BaseEstimator):
         return _OptimisticAdam(params, **kwargs)
 
 
-class TabularPTGAN(BaseEstimator):
+class TabularPTGAN(_TabularGenerator):
     """Parallelly tempered Wasserstein GAN for multimodal tabular data.
 
     This implements Algorithm 3 of Sohn and Song (2025), arXiv:2411.11786v2.
@@ -477,6 +502,8 @@ class TabularPTGAN(BaseEstimator):
     parameters are ``temperature_ratio`` (the point mass on ``alpha=1``),
     ``coherency_weight``, and ``interpolate_noise``.
     """
+
+    _device_attributes = ("generator", "critic")
 
     def __init__(
         self,
@@ -571,8 +598,7 @@ class TabularPTGAN(BaseEstimator):
         """
         if self.seed is not None:
             torch.manual_seed(self.seed)
-        x = _as_2d_tensor(X, self.device)
-        c = self._context_tensor(context, x.shape[0])
+        x, c = self._training_inputs(X, context)
         input_dim = x.shape[1]
         context_dim = c.shape[1]
         self.noise_dim_ = int(self.noise_dim or input_dim)
@@ -590,13 +616,13 @@ class TabularPTGAN(BaseEstimator):
             lower,
             upper,
             self.binary_dims,
-        ).to(self.device)
+        ).to(x)
         self.critic = _WGANCritic(
             input_dim,
             context_dim + 1,
             self.critic_hidden_dims,
             self.critic_dropout,
-        ).to(self.device)
+        ).to(x)
         generator_opt = self._make_optimizer(self.generator.parameters())
         critic_opt = self._make_optimizer(self.critic.parameters())
         self.history = {key: [] for key in self.history}
@@ -609,8 +635,8 @@ class TabularPTGAN(BaseEstimator):
                 x1, c1 = self._draw_rows(x, c, batch_size)
                 x2, c2 = self._draw_rows(x, c, batch_size)
                 alpha1 = self._draw_training_alpha(batch_size)
-                alpha2 = torch.rand(batch_size, 1, device=self.device)
-                nu = torch.rand(batch_size, 1, device=self.device)
+                alpha2 = torch.rand_like(alpha1)
+                nu = torch.rand_like(alpha1)
 
                 q1 = alpha1 * x1 + (1.0 - alpha1) * x2
                 q2 = alpha2 * x1 + (1.0 - alpha2) * x2
@@ -733,8 +759,8 @@ class TabularPTGAN(BaseEstimator):
         return torch.cat([context, self._temperature_feature(alpha)], dim=1)
 
     def _draw_training_alpha(self, n: int) -> torch.Tensor:
-        uniform = torch.rand(n, 1, device=self.device)
-        original = torch.rand(n, 1, device=self.device) < self.temperature_ratio
+        uniform = torch.rand(n, 1, device=self.device, dtype=torch.float32)
+        original = torch.rand_like(uniform) < self.temperature_ratio
         return torch.where(original, torch.ones_like(uniform), uniform)
 
     def _alpha_tensor(self, alpha: Any, n: int) -> torch.Tensor:
@@ -743,24 +769,16 @@ class TabularPTGAN(BaseEstimator):
             value = value.expand(n, 1)
         if value.shape[0] != n:
             raise ValueError("alpha must be scalar or have one value per sample.")
-        if torch.any((value < 0) | (value > 1)):
+        if not torch.isfinite(value).all() or torch.any((value < 0) | (value > 1)):
             raise ValueError("alpha must lie in [0, 1].")
         return value
 
     def _reference_noise(self, n: int, alpha: torch.Tensor) -> torch.Tensor:
-        z1 = torch.randn(n, self.noise_dim_, device=self.device)
+        z1 = torch.randn(n, self.noise_dim_, device=self.device, dtype=alpha.dtype)
         if not self.interpolate_noise:
             return z1
-        z2 = torch.randn(n, self.noise_dim_, device=self.device)
+        z2 = torch.randn_like(z1)
         return alpha * z1 + (1.0 - alpha) * z2
-
-    def _context_tensor(self, context: Optional[Any], n: int) -> torch.Tensor:
-        if context is None:
-            return torch.zeros(n, 0, device=self.device)
-        c = _as_2d_tensor(context, self.device)
-        if c.shape[0] != n:
-            raise ValueError("Context rows must match X rows or requested sample size.")
-        return c
 
     def _bound_tensor(self, bound: Optional[Any], dim: int) -> Optional[torch.Tensor]:
         if bound is None:
@@ -807,7 +825,7 @@ class TabularPTGAN(BaseEstimator):
         fake_x: torch.Tensor,
         network_context: torch.Tensor,
     ) -> torch.Tensor:
-        alpha = torch.rand(real_x.shape[0], 1, device=self.device)
+        alpha = torch.rand(real_x.shape[0], 1, device=self.device, dtype=real_x.dtype)
         mixed = (alpha * real_x + (1.0 - alpha) * fake_x).requires_grad_(True)
         score = self.critic(mixed, network_context)
         gradient = torch.autograd.grad(
@@ -843,7 +861,10 @@ class _TimeEmbedding(nn.Module):
     def forward(self, t: torch.Tensor) -> torch.Tensor:
         half = self.dim // 2
         freqs = torch.exp(
-            torch.linspace(0, np.log(10000.0), half, device=t.device) * -1.0
+            torch.linspace(
+                0, np.log(10000.0), half, device=t.device, dtype=torch.float32
+            )
+            * -1.0
         )
         args = t.float().unsqueeze(1) * freqs.unsqueeze(0)
         embedding = torch.cat([torch.sin(args), torch.cos(args)], dim=1)
@@ -878,8 +899,17 @@ class _Denoiser(nn.Module):
         return self.net(torch.cat([x_t, context, self.time_embedding(t)], dim=1))
 
 
-class TabularDiffusion(BaseEstimator):
+class TabularDiffusion(_TabularGenerator):
     """Small DDPM-style diffusion model for continuous tabular rows."""
+
+    _device_attributes = (
+        "denoiser",
+        "betas",
+        "alphas",
+        "alpha_bars",
+        "sqrt_alpha_bars",
+        "sqrt_one_minus_alpha_bars",
+    )
 
     def __init__(
         self,
@@ -901,6 +931,10 @@ class TabularDiffusion(BaseEstimator):
         self.n_timesteps = int(n_timesteps)
         self.beta_start = float(beta_start)
         self.beta_end = float(beta_end)
+        if self.n_timesteps < 1 or not 0 < self.beta_start <= self.beta_end < 1:
+            raise ValueError(
+                "Use a positive step count and 0 < beta_start <= beta_end < 1."
+            )
         self.batch_size = int(batch_size)
         self.max_steps = int(max_steps)
         self.lr = float(lr)
@@ -926,8 +960,8 @@ class TabularDiffusion(BaseEstimator):
         """
         if self.seed is not None:
             torch.manual_seed(self.seed)
-        x = _as_2d_tensor(X, self.device)
-        c = self._context_tensor(context, x.shape[0])
+        x, c = self._training_inputs(X, context)
+        self.history = {"loss": []}
         self._setup_schedule()
         self.denoiser = _Denoiser(
             x.shape[1],
@@ -935,7 +969,7 @@ class TabularDiffusion(BaseEstimator):
             self.hidden_dims,
             self.time_dim,
             self.dropout,
-        ).to(self.device)
+        ).to(x)
         opt = torch.optim.AdamW(self.denoiser.parameters(), lr=self.lr)
         loader = DataLoader(
             TensorDataset(x, c),
@@ -993,10 +1027,11 @@ class TabularDiffusion(BaseEstimator):
         """
         if not hasattr(self, "denoiser"):
             raise RuntimeError("TabularDiffusion must be fitted before sampling.")
-        self.denoiser.eval()
         c = self._context_tensor(context, n)
+        was_training = self.denoiser.training
+        self.denoiser.eval()
         data_dim = self.denoiser.net.net[-1].out_features
-        x = torch.randn(n, data_dim, device=self.device)
+        x = torch.randn(n, data_dim, device=self.device, dtype=self.betas.dtype)
         with torch.no_grad():
             for step in reversed(range(self.n_timesteps)):
                 t = torch.full((n,), step, device=self.device, dtype=torch.long)
@@ -1011,6 +1046,7 @@ class TabularDiffusion(BaseEstimator):
                     x = mean + torch.sqrt(beta) * torch.randn_like(x)
                 else:
                     x = mean
+        self.denoiser.train(was_training)
         return x.detach().cpu()
 
     def _setup_schedule(self) -> None:
@@ -1019,19 +1055,12 @@ class TabularDiffusion(BaseEstimator):
             self.beta_end,
             self.n_timesteps,
             device=self.device,
+            dtype=torch.float32,
         )
         self.alphas = 1.0 - self.betas
         self.alpha_bars = torch.cumprod(self.alphas, dim=0)
         self.sqrt_alpha_bars = torch.sqrt(self.alpha_bars)
         self.sqrt_one_minus_alpha_bars = torch.sqrt(1.0 - self.alpha_bars)
-
-    def _context_tensor(self, context: Optional[Any], n: int) -> torch.Tensor:
-        if context is None:
-            return torch.zeros(n, 0, device=self.device)
-        c = _as_2d_tensor(context, self.device)
-        if c.shape[0] != n:
-            raise ValueError("Context rows must match X rows or requested sample size.")
-        return c
 
 
 class SafetensorsLLMInContextGenerator(BaseEstimator):

@@ -11,7 +11,7 @@ The second step estimates a linear model with group-by-time fixed effects.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Optional
 
 import torch
 
@@ -188,13 +188,15 @@ def _torch_kmeans(
     seed: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Minimal torch fallback for K-Means clustering."""
-    torch.manual_seed(seed)
+    generator = torch.Generator(device=embeddings.device).manual_seed(seed)
     n_units = embeddings.shape[0]
     if n_groups > n_units:
         raise ValueError("`n_groups` cannot exceed the number of units.")
 
     centers = embeddings[
-        torch.randperm(n_units, device=embeddings.device)[:n_groups]
+        torch.randperm(n_units, device=embeddings.device, generator=generator)[
+            :n_groups
+        ]
     ].clone()
 
     for _ in range(niter):
@@ -285,6 +287,17 @@ class KNNGroupedFixedEffects(BaseEstimator):
     include_outcome : bool, default=True
         Whether to include the outcome in the default panel embeddings.
     """
+
+    _device_attributes = (
+        "linear_model_",
+        "group_ids_",
+        "group_time_ids_",
+        "neighbor_indices_",
+        "embeddings_",
+        "smoothed_embeddings_",
+        "unit_levels_",
+        "time_levels_",
+    )
 
     def __init__(
         self,
@@ -414,7 +427,7 @@ class KNNGroupedFixedEffects(BaseEstimator):
                     "`classification_unit_ids` must be a vector with one entry per "
                     "unit-level classification-feature row."
                 )
-            if embeddings.shape[0] != unit_levels.numel():
+            if classification_features.shape[0] != unit_levels.numel():
                 raise ValueError(
                     "`classification_unit_ids` is only valid when `classification_features` "
                     "has one row per unit, not one row per observation."

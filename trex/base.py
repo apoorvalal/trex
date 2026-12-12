@@ -14,6 +14,9 @@ class BaseEstimator(ABC):
         'cuda' if available, otherwise 'cpu'.
     """
 
+    # Fitted tensors and modules outside params that must follow the estimator.
+    _device_attributes: tuple[str, ...] = ()
+
     def __init__(self, device: Optional[Union[torch.device, str]] = None):
         # Auto-detect best device if not specified
         if device is None:
@@ -41,7 +44,13 @@ class BaseEstimator(ABC):
             Self for method chaining
         """
         self.device = torch.device(device) if isinstance(device, str) else device
-        if self.params:
+        for name in self._device_attributes:
+            value = getattr(self, name, None)
+            if value is not None:
+                setattr(self, name, value.to(self.device))
+        if isinstance(self.params, torch.Tensor):
+            self.params = self.params.to(self.device)
+        elif self.params:
             self.params = {
                 k: v.to(self.device) if isinstance(v, torch.Tensor) else v
                 for k, v in self.params.items()

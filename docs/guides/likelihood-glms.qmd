@@ -60,7 +60,9 @@ plt.show()
 
 ## Additive effects and computational choices
 
-These two GLM classes support fixed-effect ID blocks through `fe`, sparse incidence designs through `fe_design`, and offsets. The linear index becomes $x_i'\beta+\sum_d\alpha^{(d)}_{g_d(i)}+o_i$. Prediction must supply the matching FE inputs; unseen levels do not have an estimated effect. This is a likelihood fit with nuisance effects, **not** ordinary linear demeaning followed by a GLM.
+These two GLM classes support fixed-effect ID blocks through `fe`, sparse incidence designs through `fe_design`, and offsets. The linear index becomes $x_i'\beta+\sum_d\alpha^{(d)}_{g_d(i)}+o_i$. Trex fixes the first level of each block at zero. Include a constant in `X` to estimate the baseline log odds or log mean.
+
+For the original design in training order, prediction can reuse the fitted fixed effects and offsets. For a new design or a different row order, supply the matching effects and offsets explicitly. This matters even when only the exposure or group changes and the feature rows look identical. Unseen levels have no estimated effect.
 
 The default optimizer is LBFGS. First-order optimizers can use `batch_size` for supported GLMs. `stderr=False` skips the information calculation when only fitting or prediction is desired. Sparse effects can reduce representation cost, but inference and nuisance blocks may still impose substantial memory costs.
 

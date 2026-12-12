@@ -27,6 +27,10 @@ does not require matching their level exactly. Time weights compare the
 controls' pre-period outcomes to their average post-period outcomes. Ridge
 regularization and simplex constraints limit unstable extrapolation.
 
+The default penalties use the sample standard deviation of the controls'
+pre-treatment first differences. With fewer than two such differences, set
+`zeta_omega` and `zeta_lambda` explicitly for the weights you estimate.
+
 ## The simplex subproblem
 
 Trex solves subproblems of the form

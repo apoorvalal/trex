@@ -112,7 +112,9 @@ class TabularTransformer:
         random_state: Optional[int] = None,
     ) -> np.ndarray:
         self._check_is_fitted()
-        values = np.asarray(values, dtype=np.float64)
+        values, columns = self._values_and_columns(values)
+        if self.column_names is not None and columns != self.column_names:
+            raise ValueError("Prediction columns must match training order")
         self._validate_values(values)
         array = values * self.std_ + self.mean_
 

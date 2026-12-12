@@ -95,7 +95,14 @@ print(f"Robust SE: {model.params['se']}")
 ### Instrumental Variables via GMM
 
 ```python
+import torch
 from trex.gmm import GMMEstimator
+
+torch.manual_seed(7)
+instruments = torch.randn(800, 2)
+shock = torch.randn(800)
+endogenous_vars = (instruments @ torch.tensor([0.8, 0.5]) + shock)[:, None]
+outcome = 1.5 * endogenous_vars[:, 0] + 0.6 * shock + torch.randn(800)
 
 # Define IV moment condition: E[Z'(Y - X'β)] = 0
 def iv_moment(Z, Y, X, beta):
@@ -112,6 +119,12 @@ print(gmm.summary())
 ```python
 import torch
 from trex import MaximumMomentRestriction
+
+torch.manual_seed(7)
+instruments = torch.randn(300, 1)
+shock = torch.randn(300, 1)
+treatment = instruments + 0.5 * shock
+outcome = torch.sin(treatment) + 0.3 * shock
 
 # NPIV-style residual moment E[f(T) - Y | Z] = 0
 model = torch.nn.Sequential(
@@ -180,6 +193,7 @@ itself, drives the stabilization.
 ### Maximum Likelihood Estimation
 
 ```python
+import torch
 from trex import LogisticRegression
 
 # Binary response model
@@ -203,13 +217,18 @@ classes = model.predict(X, threshold=0.5)
 import torch
 from trex import LogisticRegression, PoissonRegression
 
+torch.manual_seed(12)
 n_firms, n_years = 50, 12
 n_obs = n_firms * n_years
 
-X = torch.randn(n_obs, 2)
+# Each FE block has a zero reference level. Include the intercept explicitly.
+X = torch.column_stack([torch.ones(n_obs), torch.randn(n_obs, 2)])
 firm_ids = torch.repeat_interleave(torch.arange(n_firms), n_years)
 year_ids = torch.tile(torch.arange(n_years), (n_firms,))
 offset = 0.1 * torch.randn(n_obs)
+eta = X @ torch.tensor([0.2, 0.4, -0.3]) + 0.3 * torch.randn(n_firms)[firm_ids]
+y_binary = torch.bernoulli(torch.sigmoid(eta + 0.2 * torch.randn(n_years)[year_ids] + offset))
+y_count = torch.poisson(torch.exp(eta))
 
 # Fixed-effects logit
 logit = LogisticRegression(maxiter=100)
@@ -241,16 +260,19 @@ when you already have one-hot FE structures in CSR or COO format.
 ### Discrete Choice: Low-Rank Logit
 
 ```python
+import torch
 from trex.choice import LowRankLogit
 
 # Large-scale choice data with varying assortments
+torch.manual_seed(7)
 n_users, n_items, rank = 1000, 100, 5
 user_indices = torch.randint(0, n_users, (5000,))
-chosen_items = torch.randint(0, n_items, (5000,))
 assortments = torch.randint(0, 2, (5000, n_items)).float()  # Binary availability
+assortments[:, 0] = 1  # Every user has at least one option
+chosen_items = torch.multinomial(assortments, 1).squeeze(1)
 
 # Factorized utility model: Θ = AB' with zero-sum normalization
-model = LowRankLogit(rank=rank, n_users=n_users, n_items=n_items, lam=0.01)
+model = LowRankLogit(rank=rank, n_users=n_users, n_items=n_items, lam=0.01, maxiter=40)
 model.fit(user_indices, chosen_items, assortments)
 
 # Counterfactual analysis
@@ -268,18 +290,16 @@ use NumPy/SciPy on the CPU; float64 paths are incompatible with Apple MPS.
 See the [device guide](https://apoorvalal.github.io/trex/start/numerics.html).
 
 ```python
-# Automatic device detection
-model = LinearRegression()  # Uses CUDA if available, else CPU
-model.fit(X, y)
-
-# Explicit device control
-model_cpu = LinearRegression(device='cpu')
-model_gpu = LogisticRegression(device='cuda')
+import torch
+from trex import LinearRegression
 
 # Move fitted models between devices
-model.fit(X_cpu, y_cpu)
-model.to('cuda')  # Transfer to GPU
-predictions = model.predict(X_gpu)  # Input data auto-moved to model device
+X_cpu = torch.randn(100, 3)
+y_cpu = X_cpu[:, 0] + torch.randn(100)
+model = LinearRegression(device="cpu").fit(X_cpu, y_cpu)
+if torch.cuda.is_available():
+    model.to("cuda")
+predictions = model.predict(X_cpu)  # Input follows the model to its device
 ```
 
 ## Mathematical Framework
@@ -299,7 +319,7 @@ $$\sqrt{n}(\hat{\theta} - \theta_0) \xrightarrow{d} N(0, (G'\Omega^{-1}G)^{-1})$
 
 ### HAC-Robust Inference
 
-For time series or spatial dependence, the library implements Newey-West (1987) HAC covariance:
+For observations in time order, `iid=False` selects Newey-West (1987) HAC covariance.
 
 $$\hat{\Omega}_{HAC} = \hat{\Gamma}_0 + \sum_{j=1}^L w_j(\hat{\Gamma}_j + \hat{\Gamma}_j')$$
 
@@ -307,7 +327,7 @@ with Bartlett kernel weights $w_j = 1 - j/(L+1)$ and automatic bandwidth selecti
 
 ### Fixed Effects
 
-Multi-way fixed effects are eliminated via alternating projections (Gaure, 2013). For two-way effects:
+Multi-way fixed effects are eliminated via alternating projections (Gaure, 2013). For an unweighted, balanced panel with two-way effects,
 
 $$\ddot{y}_{it} = \ddot{x}_{it}'\beta + \ddot{\epsilon}_{it}$$
 
@@ -330,6 +350,7 @@ See [mathematical notes](nb/math.pdf) for detailed exposition.
 
 ```python
 import torch.optim as optim
+from trex import LogisticRegression
 
 # Use Adam instead of default LBFGS
 model = LogisticRegression(
@@ -342,6 +363,8 @@ model = LogisticRegression(
 
 ```python
 # Linear regression solvers
+from trex import LinearRegression
+
 model_torch = LinearRegression(solver="torch")  # PyTorch lstsq (GPU-capable)
 model_numpy = LinearRegression(solver="numpy")  # NumPy fallback
 ```
@@ -351,7 +374,11 @@ model_numpy = LinearRegression(solver="numpy")  # NumPy fallback
 For datasets exceeding GPU memory, use DataLoader for batched optimization:
 
 ```python
+import torch
 from torch.utils.data import TensorDataset, DataLoader
+
+X = torch.randn(10_000, 3)
+y = X[:, 0] + torch.randn(len(X))
 
 dataset = TensorDataset(X, y)
 loader = DataLoader(dataset, batch_size=1024, shuffle=True)
@@ -362,7 +389,7 @@ loader = DataLoader(dataset, batch_size=1024, shuffle=True)
 
 ## Performance Characteristics
 
-- **GPU Acceleration**: 10-100× speedup for large datasets (n > 10,000)
+- **GPU acceleration** depends on the estimator and sample size. In the [device benchmarks](docs/benchmarks/devices.qmd), two-way fixed effects ran 8.4× faster on CUDA than on the same machine's CPU at 200,000 rows and 32 regressors. The CPU was faster at 2,000 rows and 8 regressors.
 - **Fixed Effects**: Memory-efficient alternating projections scale to millions of observations
 - **Batched Operations**: Vectorized computations throughout, compatible with `torch.compile`
 - **Numerical Stability**: Eigenvalue regularization and pseudo-inverse for ill-conditioned problems

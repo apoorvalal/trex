@@ -70,3 +70,40 @@ def test_hac_matches_statsmodels_and_factory():
     assert isinstance(GMMEstimatorTorch(GMMEstimatorTorch.iv_moment), GMMEstimatorTorch)
     with pytest.raises(ValueError, match="fitted"):
         GMMEstimatorScipy(GMMEstimatorScipy.iv_moment).summary()
+
+
+@pytest.mark.parametrize("backend", ["scipy", "torch"])
+@pytest.mark.parametrize(
+    "w_scale,g_scale", [(1e-12, 1), (1e12, 1), (1, 1e-12), (1, 1e12)]
+)
+def test_gmm_units_do_not_change_estimates_or_inference(backend, w_scale, g_scale):
+    # Overidentified mean. With equal weights, the two sample means receive
+    # equal weight and the criterion is nonzero even at the exact optimum.
+    z = np.array([[1.0, 5.0], [2.0, 6.0], [4.0, 8.0], [8.0, 11.0], [16.0, 13.0]])
+    x = np.ones((len(z), 1))
+    w = w_scale * np.eye(2)
+    m = GMMEstimator(
+        lambda z, y, x, b: g_scale * (z - b[0]),
+        weighting_matrix=w,
+        backend=backend,
+        device="cpu",
+    ).fit(z, z[:, 0], x)
+    assert_allclose(m.theta_, [z.mean()], atol=1e-7)
+    assert_allclose(m.covariance_, [[z.mean(1).var() / len(z)]], rtol=1e-7)
+    assert_allclose(m.W_, w, atol=0)
+    expected = w_scale * g_scale**2 * np.sum((z.mean(0) - z.mean()) ** 2)
+    assert_allclose(m.result_.fun, expected, rtol=1e-7, atol=0)
+
+
+def test_torch_bfgs_two_step_against_ivgmm():
+    rng = np.random.default_rng(81)
+    x = rng.normal(size=(120, 2))
+    y = x @ [1.1, 2.2] + rng.normal(size=len(x))
+    z = np.column_stack([x, rng.normal(size=len(x))])
+    est = GMMEstimatorTorch(GMMEstimatorTorch.iv_moment, device="cpu")
+    est.fit(z, y, x, fit_method="bfgs")
+    ref = IVGMM(y, None, x, z, weight_type="robust").fit(
+        iter_limit=2, initial_weight=np.eye(3), cov_type="robust", debiased=False
+    )
+    assert_allclose(est.theta_, ref.params, atol=2e-6)
+    assert_allclose(est.covariance_, ref.cov, atol=2e-7)

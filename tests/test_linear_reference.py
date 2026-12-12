@@ -65,6 +65,20 @@ def test_no_intercept_classical_variance():
     assert_allclose(m.params["se"], np.sqrt(np.diag(r["covariance"])), atol=1e-9)
 
 
+@pytest.mark.parametrize("scale", [1e-12, 1e8])
+def test_two_way_fe_keeps_rescaled_slopes(scale):
+    # Unbalanced panel so that just one projection sweep isn't enough.
+    i = np.array([0, 0, 1, 1, 1, 2, 2, 2])
+    t = np.array([0, 1, 0, 1, 2, 0, 1, 2])
+    x = np.array([1.0, 3.0, 2.0, 4.0, 3.0, 6.0, 1.0, 3.0])
+    y = 2 * x + i - 3 * t
+    m = LinearRegression(device="cpu").fit(scale * x[:, None], y, fe=[i, t], se="HC1")
+    assert_allclose(m.params["coef"].numpy() * scale, [2.0], atol=1e-9)
+    assert_allclose(m.fitted_values_, y, atol=1e-9)
+    m.fit(x[:, None], y)
+    assert m.df_resid_ is None
+
+
 def test_demeaning_returns_final_iterate_and_handles_sparse_labels():
     x = torch.tensor([1e-10, 2e-10], dtype=torch.float64)
     actual, ok = demean_torch(x, torch.tensor([-100, -100]), tol=1e-8)

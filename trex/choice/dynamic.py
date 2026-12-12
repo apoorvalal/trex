@@ -341,6 +341,10 @@ class DynamicChoiceModel(ChoiceModel):
         if not torch.allclose(row_sums, torch.ones_like(row_sums), atol=1e-5):
             raise ValueError("Transition probabilities must sum to 1 for each (x,a)")
 
+        # A deterministic transition table is often supplied as integer 0/1.
+        # CCP inversion and multinomial sampling both require floating weights.
+        if not transition_matrix.is_floating_point():
+            transition_matrix = transition_matrix.to(torch.get_default_dtype())
         self.transition_matrix = transition_matrix.to(self.device)
         self.transition_params = transition_params
 
@@ -423,7 +427,7 @@ class DynamicChoiceModel(ChoiceModel):
             self.n_states, self.n_choices, device=self.device, dtype=flow_utility.dtype
         )
 
-        for iteration in range(max_iter):
+        for _ in range(max_iter):
             v_bar_new = self._bellman_operator(v_bar, flow_utility)
             error = torch.max(torch.abs(v_bar_new - v_bar)).item()
 
@@ -1029,21 +1033,15 @@ class ReplacementUtility(nn.Module):
             "theta_replacement_cost": self.theta_replacement_cost.item(),
         }
 
+    @torch.no_grad()
     def set_params(self, theta_maintenance, theta_replacement_cost):
         """Set utility parameters from Python scalars or tensors."""
-        if isinstance(theta_maintenance, torch.Tensor):
-            self.theta_maintenance.data = theta_maintenance.to(self.device).to(
-                torch.float64
-            )
-        else:
-            self.theta_maintenance.data = torch.tensor(
-                theta_maintenance, device=self.device, dtype=torch.float64
-            )
-        if isinstance(theta_replacement_cost, torch.Tensor):
-            self.theta_replacement_cost.data = theta_replacement_cost.to(
-                self.device
-            ).to(torch.float64)
-        else:
-            self.theta_replacement_cost.data = torch.tensor(
-                theta_replacement_cost, device=self.device, dtype=torch.float64
+        for param, value in (
+            (self.theta_maintenance, theta_maintenance),
+            (self.theta_replacement_cost, theta_replacement_cost),
+        ):
+            param.copy_(
+                torch.as_tensor(value, dtype=param.dtype, device=param.device).reshape(
+                    ()
+                )
             )

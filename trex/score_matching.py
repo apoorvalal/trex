@@ -193,7 +193,9 @@ class AntitonicScore:
     def _raw_derivative(self, z: np.ndarray) -> np.ndarray:
         idx = np.searchsorted(self.domain[1:], z, side="right")
         idx = np.clip(idx, 0, self.slopes.size - 1)
-        return self.slopes[idx]
+        # np.interp extends both endpoints as constants.
+        outside = (z < self.domain[0]) | (z > self.domain[-1])
+        return np.where(outside, 0.0, self.slopes[idx])
 
     def __call__(self, z: ArrayLike) -> np.ndarray:
         arr = _as_numpy_1d(z, name="z")
@@ -375,7 +377,9 @@ class AntitonicScoreMatchingRegression(BaseEstimator):
         for _ in range(self.max_iter):
             residuals = y - X @ beta
             psi = score(residuals)
-            grad = -(X.T @ psi) / n
+            # psi is the derivative of log density in the residual y - X beta.
+            # The negative log likelihood therefore has gradient +X' psi / n.
+            grad = (X.T @ psi) / n
             grad_norm = float(np.linalg.norm(grad))
             if grad_norm < self.tol * np.sqrt(p):
                 converged = True
@@ -394,14 +398,17 @@ class AntitonicScoreMatchingRegression(BaseEstimator):
             while alpha > 1e-4:
                 candidate = beta - alpha * step
                 candidate_resid = y - X @ candidate
-                candidate_grad = -(X.T @ score(candidate_resid)) / n
+                candidate_grad = (X.T @ score(candidate_resid)) / n
                 if np.linalg.norm(candidate_grad) <= grad_norm:
                     beta = candidate
                     break
                 alpha *= 0.5
             else:
-                beta = beta - 1e-4 * step
+                break
 
+        if not converged:
+            grad = (X.T @ score(y - X @ beta)) / n
+            converged = bool(np.linalg.norm(grad) < self.tol * np.sqrt(p))
         return beta, converged
 
     def predict(self, X: ArrayLike) -> torch.Tensor:

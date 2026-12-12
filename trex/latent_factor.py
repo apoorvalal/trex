@@ -95,6 +95,8 @@ class LatentFactorGLM(BaseEstimator):
         self.optimizer_kwargs = dict(optimizer_kwargs or {})
         self.maxiter = int(maxiter)
         self.tol = float(tol)
+        if self.maxiter < 1:
+            raise ValueError("maxiter must be positive.")
         self.history: dict[str, list[float]] = {"loss": []}
         self._fit_context: Optional[dict[str, Any]] = None
         self._panel_shape: Optional[tuple[int, int]] = None
@@ -165,6 +167,8 @@ class LatentFactorGLM(BaseEstimator):
     ) -> dict[str, torch.Tensor]:
         """Convert dense panel or observation-list input into training arrays."""
         X = _to_tensor(X, self.device)
+        if not X.is_floating_point():
+            X = X.to(torch.float64)
         y = _to_tensor(y, self.device, dtype=X.dtype)
 
         if X.ndim == 3:
@@ -232,17 +236,12 @@ class LatentFactorGLM(BaseEstimator):
             raise ValueError(
                 "Observation-list fitting requires X with shape (n_obs, n_features)."
             )
-        if y.ndim != 1:
+        if y.shape != (len(X),):
             raise ValueError("Observation-list fitting requires y with shape (n_obs,).")
         if unit_ids is None or time_ids is None:
             raise ValueError("Observation-list fitting requires unit_ids and time_ids.")
 
-        unit_ids = _to_tensor(unit_ids, self.device).to(dtype=torch.int64)
-        time_ids = _to_tensor(time_ids, self.device).to(dtype=torch.int64)
-        if unit_ids.shape[0] != X.shape[0] or time_ids.shape[0] != X.shape[0]:
-            raise ValueError(
-                "unit_ids and time_ids must match the number of observations."
-            )
+        unit_ids, time_ids = self._panel_ids(unit_ids, time_ids, len(X))
 
         if mask is None:
             mask_tensor = torch.ones(X.shape[0], device=self.device, dtype=torch.bool)
@@ -271,6 +270,19 @@ class LatentFactorGLM(BaseEstimator):
             "time_levels": time_levels,
             "panel_shape": None,
         }
+
+    def _panel_ids(self, unit_ids, time_ids, n):
+        ids = [_to_tensor(x, self.device) for x in (unit_ids, time_ids)]
+        for x in ids:
+            if (
+                x.shape != (n,)
+                or not torch.isfinite(x).all()
+                or (x.is_floating_point() and not torch.equal(x, x.round()))
+            ):
+                raise ValueError(
+                    "unit_ids and time_ids must be integer vectors matching the rows of X."
+                )
+        return ids[0].long(), ids[1].long()
 
     def _initialize_parameters(
         self,
@@ -421,6 +433,13 @@ class LatentFactorGLM(BaseEstimator):
         if X_obs.shape[0] == 0:
             raise ValueError(
                 "Training data contains no observed cells after applying the mask."
+            )
+        if any(
+            v is not None and not torch.isfinite(v).all()
+            for v in (X_obs, y_obs, offset_obs)
+        ):
+            raise ValueError(
+                "Observed features, responses, and offsets must be finite."
             )
         self._validate_response(y_obs)
 
@@ -582,12 +601,7 @@ class LatentFactorGLM(BaseEstimator):
                 "Prediction feature dimension does not match the fitted model."
             )
 
-        unit_ids = _to_tensor(unit_ids, self.device).to(dtype=torch.int64)
-        time_ids = _to_tensor(time_ids, self.device).to(dtype=torch.int64)
-        if unit_ids.shape[0] != X.shape[0] or time_ids.shape[0] != X.shape[0]:
-            raise ValueError(
-                "unit_ids and time_ids must match the number of prediction rows."
-            )
+        unit_ids, time_ids = self._panel_ids(unit_ids, time_ids, len(X))
 
         if offset is None:
             offset_obs = None

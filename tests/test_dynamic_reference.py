@@ -6,6 +6,7 @@ import torch
 from numpy.testing import assert_allclose
 from scipy.special import logsumexp
 from scipy.optimize import minimize
+from trex.choice import estimate_transition_matrix, discretize_state
 from trex.choice.dynamic import (
     RustNFP,
     HotzMillerCCP,
@@ -15,6 +16,23 @@ from trex.choice.dynamic import (
 )
 
 pytestmark = pytest.mark.reference
+
+
+def test_transition_table_and_invalid_codes():
+    s = torch.tensor([0, 0, 0, 1])
+    a = torch.tensor([0, 0, 0, 1])
+    nxt = torch.tensor([1, 0, 1, 0])
+    table = estimate_transition_matrix(s, a, nxt, 2, 2)
+    np.testing.assert_allclose(
+        table, [[[1 / 3, 2 / 3], [0.5, 0.5]], [[0.5, 0.5], [1, 0]]]
+    )
+    for invalid in (a - 1, a + 1, a + 0.5, a[:3]):
+        with pytest.raises(ValueError):
+            estimate_transition_matrix(s, invalid, nxt, 2, 2)
+        with pytest.raises(ValueError):
+            estimate_transition_matrix(s, a, invalid, 2, 2)
+    bins = discretize_state(torch.arange(6, dtype=torch.float64), 3)
+    np.testing.assert_array_equal(bins, [0, 0, 1, 1, 2, 2])
 
 
 def setup_model(cls=RustNFP):

@@ -79,7 +79,7 @@ class GELEstimator:
         D: np.ndarray,
         startval: np.ndarray,
         startval2: Optional[np.ndarray] = None,
-    ) -> None:
+    ) -> "GELEstimator":
         """Fit GEL estimator with proper asymptotic standard errors"""
         D = np.asarray(D, dtype=float)
         startval = np.asarray(startval, dtype=float)
@@ -150,7 +150,9 @@ class GELEstimator:
         from scipy.stats import norm
 
         t_stats = self.est / self.se
-        p_values = 2 * (1 - norm.cdf(np.abs(t_stats)))
+        if not 0 < alpha < 1:
+            raise ValueError("alpha must be between 0 and 1")
+        p_values = 2 * norm.sf(np.abs(t_stats))
 
         critical_val = norm.ppf(1 - alpha / 2)
         ci_lower = self.est - critical_val * self.se
@@ -179,15 +181,20 @@ class GELEstimator:
     def _solve_inner(self, theta, D, start):
         from types import SimpleNamespace
 
-        moments = self.m(D, theta)
-        lam = np.asarray(start, dtype=float).copy()
+        # Measure inner convergence in units of each moment. The corresponding
+        # change of multiplier coordinates leaves every tilt g_i' lambda intact.
+        moments = np.asarray(self.m(D, theta), dtype=float)
+        scale = np.max(np.abs(moments), axis=0)
+        scale[scale == 0] = 1.0
+        moments = moments / scale
+        lam = np.asarray(start, dtype=float) * scale
         n = len(moments)
         for _ in range(200):
             tilts = moments @ lam
             objective = -self.rho(tilts).mean()
             gradient = -moments.T @ self.rho_prime(tilts) / n
             if np.linalg.norm(gradient, ord=np.inf) < 1e-9:
-                return SimpleNamespace(x=lam, fun=objective * n, success=True)
+                return SimpleNamespace(x=lam / scale, fun=objective * n, success=True)
             hessian = -(moments.T * self.rho_double_prime(tilts)) @ moments / n
             step = np.linalg.solve(hessian, gradient)
             rate = 1.0

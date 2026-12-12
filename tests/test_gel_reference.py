@@ -20,6 +20,17 @@ def test_gel_mean_covariance_closed_form(rho):
     assert model.J_stat is None
 
 
+@pytest.mark.parametrize("rho", [rho_el, rho_exponential, rho_cue])
+@pytest.mark.parametrize("scale", [1e-12, 1e12])
+def test_gel_mean_rescaled_away_from_solution(rho, scale):
+    y = np.array([1.0, 2.0, 4.0, 8.0, 16.0])
+    m = GELEstimator(lambda d, b: scale * (d - b[0])[:, None], rho=rho)
+    m.fit(y, np.array([3.0]), startval2=np.array([0.01 / scale]))
+    assert_allclose(m.est, [y.mean()], atol=1e-7)
+    assert_allclose(m.Sigma, [[y.var() / len(y)]], rtol=1e-7)
+    assert_allclose(scale * m.lam_hat, 0, atol=1e-7)
+
+
 @pytest.mark.parametrize(
     "name,rho", [("EL", rho_el), ("ET", rho_exponential), ("CUE", rho_cue)]
 )
