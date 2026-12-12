@@ -112,6 +112,8 @@ def mmr_loss(
     """
     moments = _as_2d(moments)
     z = _as_2d(z).to(device=moments.device, dtype=moments.dtype)
+    if not len(moments) or len(moments) != len(z):
+        raise ValueError("MMR requires one moment row per instrument row.")
     kernel_z, _ = rbf_kernel(z, bandwidth=bandwidth)
     n = moments.shape[0]
     return torch.einsum("ir,ij,jr->", moments, kernel_z, moments) / (n**2)
@@ -210,6 +212,11 @@ class ConditionalMomentEstimator(BaseEstimator):
         z_tensor = _as_2d(_to_tensor(z, self.device, self.dtype))
         if not (t_tensor.shape[0] == y_tensor.shape[0] == z_tensor.shape[0]):
             raise ValueError("t, y, and z must have the same number of rows.")
+        if any(
+            not a.numel() or not torch.isfinite(a).all()
+            for a in (t_tensor, y_tensor, z_tensor)
+        ):
+            raise ValueError("t, y, and z must be finite and nonempty.")
         return t_tensor, y_tensor, z_tensor
 
     def moments(self, t: Any, y: Any) -> torch.Tensor:
@@ -232,7 +239,8 @@ class ConditionalMomentEstimator(BaseEstimator):
         objective: Callable[[], torch.Tensor],
         verbose: bool,
     ) -> None:
-        params = list(self.model.parameters())
+        self.history = {"loss": []}
+        params = [p for p in self.model.parameters() if p.requires_grad]
         if not params:
             raise ValueError("model must have trainable parameters.")
 
@@ -268,9 +276,13 @@ class ConditionalMomentEstimator(BaseEstimator):
         if verbose:
             print(f"Final loss: {final_loss:.6g}")
 
+    _device_attributes = ("model", "z_mean_", "z_scale_")
+
     def to(self, device: torch.device | str) -> "ConditionalMomentEstimator":
         super().to(device)
-        self.model = self.model.to(self.device)
+        for key in ("basis", "weighting_matrix", "bandwidth"):
+            if key in self.params:
+                setattr(self, key + "_", self.params[key])
         return self
 
 

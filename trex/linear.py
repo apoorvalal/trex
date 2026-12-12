@@ -22,6 +22,8 @@ class LinearRegression(BaseEstimator):
     ``fitted_values_`` includes the fitted effects for the training observations.
     """
 
+    _device_attributes = ("residuals_", "fitted_values_", "_dropped_cols")
+
     def __init__(self, solver="torch", device=None):
         super().__init__(device=device)
         if solver not in {"torch", "numpy"}:
@@ -65,6 +67,7 @@ class LinearRegression(BaseEstimator):
         if w.shape != y.shape or not torch.isfinite(w).all() or torch.any(w <= 0):
             raise ValueError("weights must be finite, strictly positive and match y")
         self.params = None
+        self.df_resid_ = None
         xw, yw = X, y
         f = None
         if fe is not None:
@@ -76,15 +79,21 @@ class LinearRegression(BaseEstimator):
                     f = f[:, None]
             if f is None or f.shape[1] == 0:
                 raise ValueError("fe must contain at least one factor")
+            # Apply the absolute stopping tolerance in comparable units for
+            # each column. A change of units must not turn a slope into an FE.
+            data = torch.column_stack([X, y])
+            scale = data.abs().amax(dim=0)
+            scale = torch.where(scale > 0, scale, torch.ones_like(scale))
             within, converged = demean_torch(
-                torch.column_stack([X, y]), f, w, tol=tol, maxiter=maxiter
+                data / scale, f, w, tol=tol, maxiter=maxiter
             )
             if not converged:
                 raise RuntimeError("Fixed-effect absorption did not converge")
+            within = within * scale
             xw, yw = within[:, :-1], within[:, -1]
         keep = torch.linalg.vector_norm(xw, dim=0) > tol * torch.linalg.vector_norm(
             X, dim=0
-        ).clamp_min(1)
+        )
         # Only FE absorption may remove columns; otherwise rank deficiency is an error.
         if f is None:
             keep = torch.ones(X.shape[1], dtype=torch.bool, device=self.device)

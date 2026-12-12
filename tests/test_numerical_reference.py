@@ -159,3 +159,68 @@ def test_glm_rejects_invalid_response():
     ]:
         with pytest.raises(ValueError):
             cls(device="cpu").fit(torch.ones((2, 1)), y)
+
+
+def test_latent_observed_data_and_ids():
+    x = torch.arange(8)[:, None]
+    y = x[:, 0] * 0.25
+    y[-1] = torch.nan
+    model = LatentFactorGLM(
+        rank=0, optimizer=torch.optim.LBFGS, device="cpu", maxiter=12
+    )
+    units = torch.arange(8) // 2
+    times = torch.arange(8) % 2
+    with pytest.raises(ValueError, match="finite"):
+        model.fit(x, y, unit_ids=units, time_ids=times)
+    model.fit(x, y, unit_ids=units, time_ids=times, mask=y.isfinite())
+    assert_allclose(model.params["coef"], [0.25], atol=1e-10)
+    for invalid in (units + 0.5, units[:, None]):
+        with pytest.raises(ValueError, match="unit_ids"):
+            model.predict_mean(x, unit_ids=invalid, time_ids=times)
+
+
+def test_dense_fe_design_requires_one_hot():
+    from trex import LogisticRegression
+
+    with pytest.raises(ValueError, match="one-hot"):
+        LogisticRegression(device="cpu").fit(
+            torch.ones(4, 1), torch.zeros(4), fe_design=[torch.full((4, 2), 0.5)]
+        )
+
+
+def test_grouped_classification_rows_and_rng():
+    from trex import KNNGroupedFixedEffects
+
+    x, y = torch.randn(20, 2), torch.randn(20)
+    unit, time = torch.arange(20) // 4, torch.arange(20) % 4
+    m = KNNGroupedFixedEffects(2, n_neighbors=1, device="cpu", use_flash_kmeans=False)
+    with pytest.raises(ValueError, match="one row per unit"):
+        m.fit(
+            x,
+            y,
+            unit,
+            time,
+            classification_features=x,
+            classification_unit_ids=torch.arange(5),
+        )
+    state = torch.random.get_rng_state()
+    m.fit(x, y, unit, time)
+    assert torch.equal(state, torch.random.get_rng_state())
+
+
+def test_conditional_moment_row_and_refit_guards():
+    x = torch.arange(10, dtype=torch.float32)
+    with pytest.raises(ValueError, match="row"):
+        mmr_loss(x[:1], x)
+    m = SieveMinimumDistance(
+        torch.nn.Linear(1, 1),
+        lambda p, y: p - y,
+        degree=1,
+        device="cpu",
+    )
+    with pytest.raises(ValueError, match="finite"):
+        m.fit(x, x * torch.nan, x)
+    m.fit(x, x, x)
+    first_length = len(m.history["loss"])
+    m.fit(x, 2 * x, x)
+    assert len(m.history["loss"]) == first_length
