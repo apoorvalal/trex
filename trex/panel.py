@@ -11,12 +11,27 @@ This module contains pure-torch implementations of two workhorse panel tools:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
+from numbers import Integral
 from typing import Optional
 
 import torch
 
 from .base import BaseEstimator
 from ._utils import _to_tensor
+
+
+def _block_panel(Y, N0, T0, device=None):
+    """Validate a complete block-treatment panel before slicing or weighting."""
+    Y = torch.as_tensor(Y, device=device)
+    if Y.ndim != 2 or not torch.isfinite(Y).all():
+        raise ValueError("Y must be a finite 2D panel matrix.")
+    for size, limit in zip((N0, T0), Y.shape):
+        if not isinstance(size, Integral) or not 0 < size < limit:
+            raise ValueError(
+                "N0 and T0 must define nonempty control/treated and pre/post blocks."
+            )
+    return Y if Y.is_floating_point() else Y.to(torch.float64)
 
 
 def _svt(
@@ -51,10 +66,20 @@ def matrix_completion_lambda_max(
     fit_time_effects: bool = True,
     n_effect_iters: int = 20,
 ) -> torch.Tensor:
-    """Largest lambda for which the SVT update returns a zero low-rank matrix."""
+    """Smallest lambda for which the SVT update returns a zero low-rank matrix."""
     Y = torch.as_tensor(Y)
+    if not Y.is_floating_point():
+        Y = Y.to(torch.float64)
     mask = torch.as_tensor(mask, device=Y.device).to(dtype=torch.bool)
-    work = torch.where(mask, Y, torch.zeros_like(Y))
+    if (
+        Y.ndim != 2
+        or mask.shape != Y.shape
+        or not mask.any()
+        or not torch.isfinite(Y[mask]).all()
+    ):
+        raise ValueError(
+            "Expected a panel and matching mask with finite observed entries."
+        )
     row_effects = torch.zeros(Y.shape[0], device=Y.device, dtype=Y.dtype)
     col_effects = torch.zeros(Y.shape[1], device=Y.device, dtype=Y.dtype)
 
@@ -128,7 +153,12 @@ class NuclearNormMatrixCompletion(BaseEstimator):
         self.maxiter = int(maxiter)
         self.effect_iters = int(effect_iters)
         self.tol = float(tol)
-        if self.maxiter < 1 or self.effect_iters < 1 or self.tol <= 0:
+        if (
+            self.maxiter < 1
+            or self.effect_iters < 1
+            or self.tol <= 0
+            or not isfinite(self.tol)
+        ):
             raise ValueError("Iteration counts and tolerance must be positive")
         self.history: dict[str, list[float]] = {"objective": [], "rmse": []}
 
@@ -204,8 +234,8 @@ class NuclearNormMatrixCompletion(BaseEstimator):
             lambda_L = float((self.lambda_fraction * lambda_max).item())
         else:
             lambda_L = float(self.lambda_L)
-        if lambda_L < 0:
-            raise ValueError("lambda_L must be nonnegative.")
+        if lambda_L < 0 or not isfinite(lambda_L):
+            raise ValueError("lambda_L must be finite and nonnegative.")
 
         L = torch.zeros_like(Y_work)
         row_effects = torch.zeros(Y.shape[0], device=self.device, dtype=Y.dtype)
@@ -216,7 +246,7 @@ class NuclearNormMatrixCompletion(BaseEstimator):
         previous_obj: Optional[float] = None
         self.history = {"objective": [], "rmse": []}
 
-        for iteration in range(self.maxiter):
+        for _ in range(self.maxiter):
             row_effects, col_effects = self._update_effects(
                 Y_work, mask_t, L, row_effects, col_effects
             )
@@ -254,7 +284,7 @@ class NuclearNormMatrixCompletion(BaseEstimator):
             singular_values=singular_values.detach(),
             lambda_L=lambda_L,
             objective=self.history["objective"][-1],
-            iterations=iteration + 1,
+            iterations=len(self.history["objective"]),
         )
         self.params = {
             "completed": self.result_.completed,
@@ -269,9 +299,18 @@ class NuclearNormMatrixCompletion(BaseEstimator):
             raise ValueError("Model has not been fitted yet.")
         return self.result_.completed
 
+    def to(self, device):
+        super().to(device)
+        if hasattr(self, "result_"):
+            for name, tensor in self.params.items():
+                setattr(self.result_, name, tensor)
+            self.result_.singular_values = self.result_.singular_values.to(self.device)
+        return self
+
 
 def collapsed_form(Y: torch.Tensor, N0: int, T0: int) -> torch.Tensor:
     """Collapse treated units and post-treatment periods as in synthdid."""
+    Y = _block_panel(Y, N0, T0)
     N, T = Y.shape
     top = torch.cat([Y[:N0, :T0], Y[:N0, T0:T].mean(dim=1, keepdim=True)], dim=1)
     bottom = torch.cat(
@@ -319,13 +358,33 @@ def simplex_least_squares_fw(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Minimize ||Ax-b||^2 + zeta^2 n ||x||^2 over simplex by Frank-Wolfe."""
     A = torch.as_tensor(A)
+    if not A.is_floating_point():
+        A = A.to(torch.float64)
     b = torch.as_tensor(b, device=A.device, dtype=A.dtype)
-    if A.ndim != 2 or b.ndim != 1 or A.shape[0] != b.shape[0]:
-        raise ValueError("A must be 2D and b must be a compatible vector.")
+    if (
+        A.ndim != 2
+        or not A.numel()
+        or b.shape != (A.shape[0],)
+        or not torch.isfinite(A).all()
+        or not torch.isfinite(b).all()
+    ):
+        raise ValueError("Expected finite nonempty A (n,p) and b (n,).")
+    if (
+        maxiter < 1
+        or not isfinite(zeta)
+        or zeta < 0
+        or not isfinite(min_decrease)
+        or min_decrease < 0
+    ):
+        raise ValueError(
+            "Use positive maxiter and finite nonnegative zeta and min_decrease."
+        )
     if x0 is None:
         x = torch.full((A.shape[1],), 1.0 / A.shape[1], device=A.device, dtype=A.dtype)
     else:
         x = torch.as_tensor(x0, device=A.device, dtype=A.dtype)
+        if x.shape != (A.shape[1],) or not torch.isfinite(x).all():
+            raise ValueError("x0 must have one finite entry per column of A.")
         x = torch.clamp(x, min=0)
         total = x.sum()
         x = torch.full_like(x, 1.0 / x.numel()) if total <= 0 else x / total
@@ -352,7 +411,28 @@ def simplex_least_squares_fw(
 
 def _noise_level(Y: torch.Tensor, N0: int, T0: int) -> torch.Tensor:
     diffs = Y[:N0, 1:T0] - Y[:N0, : T0 - 1]
+    if diffs.numel() < 2:
+        raise ValueError(
+            "Estimating the noise level requires at least two pre-treatment control differences. Supply explicit zeta_omega and zeta_lambda for small panels."
+        )
     return diffs.flatten().std(unbiased=True)
+
+
+def _panel_weights(values, size, name, *, allow_zero=False):
+    if values is None:
+        return None
+    if (
+        values.shape != (size,)
+        or not torch.isfinite(values).all()
+        or torch.any(values < 0)
+    ):
+        raise ValueError(f"{name} must contain {size} finite nonnegative weights.")
+    total = values.sum()
+    if not torch.isfinite(total) or total == 0:
+        if allow_zero and total == 0:
+            return values  # Synthetic control has no pre-period contrast.
+        raise ValueError(f"{name} must have a positive finite sum.")
+    return values / total
 
 
 @dataclass
@@ -407,30 +487,8 @@ class SyntheticDID(BaseEstimator):
         return torch.full_like(out, 1.0 / out.numel()) if total <= 0 else out / total
 
     def fit(self, Y: torch.Tensor, N0: int, T0: int) -> "SyntheticDID":
-        Y = _to_tensor(Y, self.device)
-        if Y.ndim != 2:
-            raise ValueError("Y must be a 2D panel matrix.")
+        Y = _block_panel(Y, N0, T0, self.device)
         N, T = Y.shape
-        if not (0 < N0 < N and 0 < T0 < T):
-            raise ValueError(
-                "N0 and T0 must define nonempty control/treated and pre/post blocks."
-            )
-        sigma = _noise_level(Y, N0, T0)
-        eta_omega = (
-            self.eta_omega
-            if self.eta_omega is not None
-            else ((N - N0) * (T - T0)) ** 0.25
-        )
-        zeta_omega = (
-            float(self.zeta_omega)
-            if self.zeta_omega is not None
-            else float(eta_omega * sigma)
-        )
-        zeta_lambda = (
-            float(self.zeta_lambda)
-            if self.zeta_lambda is not None
-            else float(self.eta_lambda * sigma)
-        )
 
         Yc = collapsed_form(Y, N0, T0)
         lambda_init = (
@@ -452,20 +510,35 @@ class SyntheticDID(BaseEstimator):
             self.update_omega if self.update_omega is not None else omega_init is None
         )
 
-        if lambda_init is not None:
-            if lambda_init.shape != (T0,):
-                raise ValueError("lambda_weights must have shape (T0,).")
-            lambda_init = torch.clamp(lambda_init, min=0)
-            lambda_init = lambda_init / lambda_init.sum().clamp_min(
-                torch.finfo(Y.dtype).eps
-            )
-        if omega_init is not None:
-            if omega_init.shape != (N0,):
-                raise ValueError("omega must have shape (N0,).")
-            omega_init = torch.clamp(omega_init, min=0)
-            omega_init = omega_init / omega_init.sum().clamp_min(
-                torch.finfo(Y.dtype).eps
-            )
+        lambda_init = _panel_weights(
+            lambda_init, T0, "lambda_weights", allow_zero=not update_lambda
+        )
+        omega_init = _panel_weights(omega_init, N0, "omega")
+
+        # Fixed weights and one-point simplices need no estimated noise scale.
+        eta_omega = (
+            self.eta_omega
+            if self.eta_omega is not None
+            else ((N - N0) * (T - T0)) ** 0.25
+        )
+        needs_omega = (
+            update_omega and N0 > 1 and self.zeta_omega is None and eta_omega != 0
+        )
+        needs_lambda = (
+            update_lambda
+            and T0 > 1
+            and self.zeta_lambda is None
+            and self.eta_lambda != 0
+        )
+        sigma = float(_noise_level(Y, N0, T0)) if needs_omega or needs_lambda else 0.0
+        zeta_omega = (
+            self.zeta_omega if self.zeta_omega is not None else eta_omega * sigma
+        )
+        zeta_lambda = (
+            self.zeta_lambda
+            if self.zeta_lambda is not None
+            else self.eta_lambda * sigma
+        )
 
         if update_lambda:
             lambda_, lambda_vals = simplex_least_squares_fw(
@@ -550,6 +623,16 @@ class SyntheticDID(BaseEstimator):
             raise ValueError("Model has not been fitted yet.")
         return self.result_.estimate
 
+    def to(self, device):
+        super().to(device)
+        if hasattr(self, "result_"):
+            self.result_.estimate = self.params["estimate"]
+            self.result_.omega = self.params["omega"]
+            self.result_.lambda_ = self.params["lambda"]
+            self.result_.omega_values = self.result_.omega_values.to(self.device)
+            self.result_.lambda_values = self.result_.lambda_values.to(self.device)
+        return self
+
 
 def synthdid_estimate(
     Y: torch.Tensor, N0: int, T0: int, **kwargs
@@ -560,7 +643,7 @@ def synthdid_estimate(
 
 def did_estimate(Y: torch.Tensor, N0: int, T0: int) -> torch.Tensor:
     """Classical two-way DID estimate for a block treatment design."""
-    Y = torch.as_tensor(Y)
+    Y = _block_panel(Y, N0, T0)
     N, T = Y.shape
     return (
         Y[N0:N, T0:T].mean()
@@ -574,7 +657,7 @@ def sc_estimate(
     Y: torch.Tensor, N0: int, T0: int, eta_omega: float = 1e-6, **kwargs
 ) -> SyntheticDIDResult:
     """Synthetic-control special case: no time weights and no omega intercept."""
-    Yt = torch.as_tensor(Y)
+    Yt = _block_panel(Y, N0, T0)
     return (
         SyntheticDID(
             eta_omega=eta_omega,
@@ -592,10 +675,11 @@ def matrix_completion_estimate(
     Y: torch.Tensor, N0: int, T0: int, **kwargs
 ) -> tuple[torch.Tensor, NuclearNormMatrixCompletion]:
     """Estimate ATT by imputing treated post cells with matrix completion."""
-    Y = torch.as_tensor(Y)
+    model = NuclearNormMatrixCompletion(**kwargs)
+    Y = _block_panel(Y, N0, T0, model.device)
     mask = torch.ones_like(Y, dtype=torch.bool)
     mask[N0:, T0:] = False
-    model = NuclearNormMatrixCompletion(**kwargs).fit(Y, mask=mask)
+    model.fit(Y, mask=mask)
     tau = (Y[N0:, T0:] - model.predict()[N0:, T0:]).mean()
     return tau, model
 
@@ -609,7 +693,7 @@ def panel_estimates(
     sdid_kwargs: Optional[dict] = None,
 ) -> dict[str, torch.Tensor]:
     """Compute the point-estimate row from the synthdid README estimator table."""
-    Y = torch.as_tensor(Y)
+    Y = _block_panel(Y, N0, T0)
     N, T = Y.shape
     default_methods = [
         "DID",

@@ -1,12 +1,44 @@
+import pytest
 import torch
 
 from trex.panel import (
     NuclearNormMatrixCompletion,
     SyntheticDID,
     collapsed_form,
+    did_estimate,
+    matrix_completion_estimate,
     matrix_completion_lambda_max,
     simplex_least_squares_fw,
 )
+
+
+def test_integer_panel_known_treatment_and_small_preperiod():
+    panel = torch.tensor([[1, 2], [3, 4], [2, 6]])
+    assert did_estimate(panel, 2, 1).item() == 3.0
+    with pytest.raises(ValueError, match="pre-treatment"):
+        SyntheticDID(device="cpu").fit(panel, 2, 1)
+    for kwargs in ({"zeta_omega": 1.0}, {"omega": [1, 1]}, {"omega": [1e-30, 1e-30]}):
+        result = SyntheticDID(device="cpu", **kwargs).fit(panel, 2, 1).result_
+        assert result.estimate.item() == pytest.approx(3)
+        assert result.omega.sum().item() == pytest.approx(1)
+    # A high penalty leaves the additive unit and time effects alone.
+    effect, model = matrix_completion_estimate(panel, 2, 1, lambda_L=100, tol=1e-10)
+    assert effect.item() == pytest.approx(3, abs=1e-6)
+    assert model.predict().device == effect.device
+
+
+def test_panel_guards_invalid_weights_and_missing_outcomes():
+    panel = torch.arange(12, dtype=torch.float64).reshape(3, 4)
+    for w in ([0, 0], [-1, 1], [1, float("nan")]):
+        with pytest.raises(ValueError, match="omega"):
+            SyntheticDID(device="cpu", omega=w).fit(panel, 2, 3)
+    with pytest.raises(ValueError, match="nonempty"):
+        did_estimate(panel, 0, 1)
+    panel[-1, -1] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        SyntheticDID(device="cpu").fit(panel, 2, 3)
+    with pytest.raises(ValueError, match="finite"):
+        matrix_completion_estimate(panel, 2, 3)
 
 
 def _make_low_rank_panel(seed=0, n=36, t=28, rank=2, noise=0.03, dtype=torch.float64):
