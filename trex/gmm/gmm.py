@@ -11,7 +11,6 @@ import numpy as np
 import pandas as pd
 from scipy import optimize, stats
 import torch
-import torchmin
 
 
 def moment_covariance(moments, max_lags=0):
@@ -103,6 +102,30 @@ class GMMEstimator:
         )
         return avg @ self.W_ @ avg
 
+    def _fit_step(self, start, method, verbose, tol, maxiter):
+        # A common multiplier on W (or on all moments) changes absolute
+        # gradient tolerances. Scale by the local quadratic curvature, keeping
+        # the user's criterion and the reported optimizer result in their units.
+        jac = self._jacobian_at(start)
+        scale = float(np.max(np.abs(jac.T @ self._numpy(self.W_) @ jac)))
+        if not np.isfinite(scale):
+            raise ValueError("Nonfinite GMM curvature at the starting parameters")
+        if scale == 0:
+            scale = 1.0
+
+        def objective(beta):
+            return self.gmm_objective(beta) / scale
+
+        result = self._optimize(objective, start, method, verbose, tol, maxiter)
+        result.fun = result.fun * scale
+        for name in ("jac", "grad", "hess"):
+            value = getattr(result, name, None)
+            if isinstance(value, (np.ndarray, torch.Tensor)):
+                setattr(result, name, value * scale)
+        if isinstance(getattr(result, "hess_inv", None), (np.ndarray, torch.Tensor)):
+            result.hess_inv = result.hess_inv / scale
+        return result
+
     def _compute_hac_covariance(self, moments, max_lags=None):
         if max_lags is None:
             max_lags = min(
@@ -178,7 +201,7 @@ class GMMEstimator:
         if (
             weight.shape != (q, q)
             or not np.isfinite(weight).all()
-            or not np.allclose(weight, weight.T)
+            or not np.allclose(weight, weight.T, atol=0, rtol=1e-10)
             or np.linalg.eigvalsh(weight).min() <= 0
         ):
             raise ValueError(
@@ -186,12 +209,12 @@ class GMMEstimator:
             )
         self.W_ = self._convert(weight)
         self.theta_ = self.std_errors_ = None
-        result = self._optimize(start, fit_method, verbose, tol, maxiter)
+        result = self._fit_step(start, fit_method, verbose, tol, maxiter)
         if mode == "optimal" and two_step:
             self.W_ = self.optimal_weighting_matrix(
                 self._moments(self._convert(self._numpy(result.x)))
             )
-            result = self._optimize(
+            result = self._fit_step(
                 self._numpy(result.x), fit_method, verbose, tol, maxiter
             )
         self.result_ = result
@@ -200,6 +223,7 @@ class GMMEstimator:
         self.Omega_ = moment_covariance(moments, self.max_lags_)
         self.Gamma_ = self.jacobian_moment_cond()
         w = self._numpy(self.W_)
+        w = w / np.max(np.abs(w))
         bread_inv = self.Gamma_.T @ w @ self.Gamma_
         if np.linalg.matrix_rank(bread_inv) < self.k_:
             raise ValueError("Parameters are not locally identified by these moments")
@@ -213,17 +237,17 @@ class GMMEstimator:
     def jacobian_moment_cond(self):
         if self.theta_ is None:
             raise ValueError("Model must be fitted first")
+        self.jac_est_ = self._jacobian_at(self.theta_)
+        return self.jac_est_
+
+    def _jacobian_at(self, beta):
         if isinstance(self, GMMEstimatorTorch):
-            theta = self._convert(self.theta_).requires_grad_(True)
+            theta = self._convert(beta).requires_grad_(True)
             jac = torch.autograd.functional.jacobian(
                 lambda b: self._moments(b).mean(dim=0), theta
             )
-            self.jac_est_ = self._numpy(jac)
-        else:
-            self.jac_est_ = numerical_jacobian(
-                lambda b: self._moments(b).mean(axis=0), self.theta_
-            )
-        return self.jac_est_
+            return self._numpy(jac)
+        return numerical_jacobian(lambda b: self._moments(b).mean(axis=0), beta)
 
     def summary(self, prec=4, alpha=0.05):
         if self.theta_ is None or self.std_errors_ is None:
@@ -238,30 +262,32 @@ class GMMEstimator:
                 "std err": self.std_errors_,
                 "t": z,
                 "p-value": 2 * stats.norm.sf(np.abs(z)),
-                f"[{alpha/2}": self.theta_ - bound,
-                f"{1-alpha/2}]": self.theta_ + bound,
+                f"[{alpha / 2}": self.theta_ - bound,
+                f"{1 - alpha / 2}]": self.theta_ + bound,
             }
         ).round(prec)
 
 
 class GMMEstimatorScipy(GMMEstimator):
-    def _optimize(self, start, method, verbose, tol, maxiter):
+    def _optimize(self, objective, start, method, verbose, tol, maxiter):
         result = optimize.minimize(
-            self.gmm_objective,
+            objective,
             start,
             method=method or "BFGS",
             jac=lambda b: numerical_jacobian(
-                lambda p: np.atleast_1d(self.gmm_objective(p)), b
+                lambda p: np.atleast_1d(objective(p)), b
             ).ravel(),
             tol=tol,
             options={"maxiter": maxiter},
         )
-        gradient = numerical_jacobian(
-            lambda p: np.atleast_1d(self.gmm_objective(p)), result.x
-        )
-        if not np.isfinite(result.fun) or (
-            not result.success
-            and np.linalg.norm(gradient, ord=np.inf) > max(1e-6, 10 * tol)
+        gradient = numerical_jacobian(lambda p: np.atleast_1d(objective(p)), result.x)
+        if (
+            not np.isfinite(result.fun)
+            or not np.isfinite(gradient).all()
+            or (
+                not result.success
+                and np.linalg.norm(gradient, ord=np.inf) > max(1e-6, 10 * tol)
+            )
         ):
             raise RuntimeError(f"GMM optimization failed: {result.message}")
         return result
@@ -272,7 +298,7 @@ class GMMEstimatorScipy(GMMEstimator):
 
 
 class GMMEstimatorTorch(GMMEstimator):
-    def _optimize(self, start, method, verbose, tol, maxiter):
+    def _optimize(self, objective, start, method, verbose, tol, maxiter):
         if method is None or method == "l-bfgs":
             from types import SimpleNamespace
 
@@ -287,7 +313,7 @@ class GMMEstimatorTorch(GMMEstimator):
 
             def closure():
                 optimizer.zero_grad()
-                loss = self.gmm_objective(p)
+                loss = objective(p)
                 loss.backward()
                 return loss
 
@@ -300,18 +326,29 @@ class GMMEstimatorTorch(GMMEstimator):
                 message="LBFGS gradient tolerance not met",
             )
         else:
+            import torchmin
+
+            # BFGS checks the directional derivative (quadratic in the
+            # gradient) before taking a step. Its default cutoff can stop a
+            # descent step while the gradient is still above tolerance.
+            options = {"gtd_tol": tol**2} if method.lower() == "bfgs" else {}
             result = torchmin.minimize(
-                self.gmm_objective,
+                objective,
                 self._convert(start),
                 method=method,
                 tol=tol,
                 max_iter=maxiter,
                 disp=verbose,
+                options=options,
             )
         p = result.x.detach().requires_grad_(True)
-        gradient = torch.autograd.grad(self.gmm_objective(p), p)[0]
-        if not torch.isfinite(result.fun) or (
-            not result.success and float(gradient.abs().max()) > max(1e-6, 10 * tol)
+        gradient = torch.autograd.grad(objective(p), p)[0]
+        if (
+            not torch.isfinite(result.fun)
+            or not torch.isfinite(gradient).all()
+            or (
+                not result.success and float(gradient.abs().max()) > max(1e-6, 10 * tol)
+            )
         ):
             raise RuntimeError(f"GMM optimization failed: {result.message}")
         return result
